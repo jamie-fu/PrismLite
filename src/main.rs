@@ -259,7 +259,7 @@ impl HostState {
             HotkeyAction::Search => {
                 if !cfg.quick_search.enabled {
                     if let Some(t) = &self.tray {
-                        t.show_balloon("快捷搜索已关闭", "请在雪棱效率中心中重新启用。");
+                        t.show_balloon("快捷搜索已关闭", "请在「棱光 PrismLite」设置中重新启用。");
                     }
                     return;
                 }
@@ -367,10 +367,13 @@ impl HostState {
                 Err(e) => format!("翻译失败：{e}"),
             };
             let payload = Box::new(OcrPopupPayload {
-                title: format!("快捷译文（{engine}）"),
+                title: format!("快捷译文 · {engine}"),
                 source_text,
                 translated_text: translated,
                 overlay: None,
+                preview_img: None,
+                default_translate_tab: true,
+                is_update_only: false,
             });
             unsafe {
                 let _ = PostMessageW(
@@ -421,17 +424,23 @@ impl HostState {
                     },
                     translated_text: qr_val,
                     overlay: None,
+                    preview_img: Some((width, height, bgra)),
+                    default_translate_tab: true,
+                    is_update_only: false,
                 });
             } else if !ocr_text.trim().is_empty() {
-                // 阶段 1：离线 OCR 毫秒级直出弹窗（绝不让用户干等网络翻译！）
+                // 阶段 1：离线 OCR 毫秒级直出左右对照弹窗（先展示左原图 + 右提取文字）
                 post(OcrPopupPayload {
-                    title: "离线 OCR 识别完成 · 正在翻译...".to_string(),
+                    title: "正在后台翻译...".to_string(),
                     source_text: ocr_text.clone(),
-                    translated_text: "正在联网翻译，可直接点击左下角「复制原文」...".to_string(),
+                    translated_text: "正在联网翻译，请稍候...".to_string(),
                     overlay: None,
+                    preview_img: Some((width, height, bgra.clone())),
+                    default_translate_tab: false,
+                    is_update_only: false,
                 });
 
-                // 阶段 2：单次批量翻译（严格 3~5s 超时，绝不循环 40 次阻塞）
+                // 阶段 2：单次批量翻译（国内直连引擎，严格超时），到达后原地刷新译文并保留已有原图
                 let joined = if !boxes.is_empty() {
                     boxes
                         .iter()
@@ -457,10 +466,13 @@ impl HostState {
                 };
 
                 post(OcrPopupPayload {
-                    title: format!("WinRT 离线 OCR + 译文（{engine}）"),
+                    title: format!("翻译就绪 · {engine}"),
                     source_text: ocr_text,
                     translated_text: translated,
                     overlay: overlay_img,
+                    preview_img: None,
+                    default_translate_tab: false,
+                    is_update_only: true,
                 });
             } else {
                 let reason = match ocr_err {
@@ -468,10 +480,13 @@ impl HostState {
                     None => "未在选区中检测到可识别的文字或二维码（建议适当扩大文字周围留白后重试）。".to_string(),
                 };
                 post(OcrPopupPayload {
-                    title: "离线 OCR / 二维码".to_string(),
-                    source_text: format!("选区 {width}×{height}"),
+                    title: "未检测到文字".to_string(),
+                    source_text: reason.clone(),
                     translated_text: reason,
                     overlay: None,
+                    preview_img: Some((width, height, bgra)),
+                    default_translate_tab: false,
+                    is_update_only: false,
                 });
             }
 
@@ -980,9 +995,6 @@ unsafe extern "system" fn host_wnd_proc(
                     if let Some(sw) = state.settings_hwnd {
                         ui::settings::refresh_live(sw, &state.config.borrow().theme);
                     }
-                    if let Some(t) = &state.tray {
-                        t.show_balloon("路径已复制并进入第 1 条剪切板", &path);
-                    }
                 }
                 LRESULT(0)
             }
@@ -999,9 +1011,6 @@ unsafe extern "system" fn host_wnd_proc(
                             if let Some(sw) = state.settings_hwnd {
                                 ui::settings::refresh_live(sw, &state.config.borrow().theme);
                             }
-                            if let Some(t) = &state.tray {
-                                t.show_balloon("贴图已复制", &format!("已写入剪切板 ({width}×{height})"));
-                            }
                         }
                         2 => {
                             let dir = PathBuf::from(&state.config.borrow().save_dir);
@@ -1011,11 +1020,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 .map(|d| d.as_secs())
                                 .unwrap_or(0);
                             let path = dir.join(format!("Pin_{ts}.png"));
-                            if wic::save_bgra_to_png(&path, width, height, &bgra).is_ok() {
-                                if let Some(t) = &state.tray {
-                                    t.show_balloon("贴图已保存", &path.display().to_string());
-                                }
-                            }
+                            let _ = wic::save_bgra_to_png(&path, width, height, &bgra);
                         }
                         3 => {
                             state.run_ocr_and_translate_async(width, height, bgra, Some((x, y)));
@@ -1041,12 +1046,6 @@ unsafe extern "system" fn host_wnd_proc(
                             if let Some(sw) = state.settings_hwnd {
                                 ui::settings::refresh_live(sw, &state.config.borrow().theme);
                             }
-                            if let Some(t) = &state.tray {
-                                t.show_balloon(
-                                    "截图已复制",
-                                    &format!("已写入剪贴板并缓存至历史队列 ({width}×{height})"),
-                                );
-                            }
                         }
                         CaptureOutcome::PickColor(hex) => {
                             let _ = write_unicode_text(&hex);
@@ -1054,18 +1053,8 @@ unsafe extern "system" fn host_wnd_proc(
                             if let Some(sw) = state.settings_hwnd {
                                 ui::settings::refresh_live(sw, &state.config.borrow().theme);
                             }
-                            if let Some(t) = &state.tray {
-                                t.show_balloon(
-                                    "放大镜取色",
-                                    &format!("已复制色值 {hex} 并存入第 1 条剪切板"),
-                                );
-                            }
                         }
-                        CaptureOutcome::SavedFile(path) => {
-                            if let Some(t) = &state.tray {
-                                t.show_balloon("截图已保存", &path.display().to_string());
-                            }
-                        }
+                        CaptureOutcome::SavedFile(_path) => {}
                         CaptureOutcome::SendToOcr { x, y, width, height, bgra } => {
                             state.run_ocr_and_translate_async(width, height, bgra, Some((x, y)));
                         }
@@ -1104,9 +1093,6 @@ unsafe extern "system" fn host_wnd_proc(
                     state.clip_ring.borrow_mut().push_text(&txt);
                     if let Some(sw) = state.settings_hwnd {
                         ui::settings::refresh_live(sw, &state.config.borrow().theme);
-                    }
-                    if let Some(t) = &state.tray {
-                        t.show_balloon("已复制到第 1 条剪切板", &txt);
                     }
                 }
                 LRESULT(0)

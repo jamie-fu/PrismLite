@@ -1,14 +1,22 @@
-//! 快捷 OCR / 二维码 / 原位译文结果浮窗（类微信/PixPin 可自由划选 + 滚动体验）
-//! - 离线 OCR 完成后毫秒级弹出，后台异步翻译到达后原地无闪烁更新
-//! - 内置两个原生 Win32 只读可滚动 EDIT 文本框：支持鼠标自由划选局部文字/数字 Ctrl+C，超长多行文本自动滚动不截断
-//! - 支持左键拖拽标题栏、一键「复制原文 / 原位贴屏译文 / 复制译文」、Esc 或右上角 × 关闭
+//! 仿微信 PC 版「提取文字」左右分栏对照式 OCR / 翻译浮窗
+//! - 截图 OCR 模式（780×480 DIP 左右分栏）：
+//!   * 左栏：暗色画布等比居中展示截图原图，方便边看原图边核对识别结果
+//!   * 右栏：顶部「提取文字 | 翻译」标签切换（支持 ←/→ 切 Tab）+ 超大可划选/可滚动只读文本框 + 底部「复制全部 / 原位贴屏译文」
+//! - 纯文本翻译模式（460×340 DIP 单栏）：无多余空白，直出译文
+//! - 支持标题栏拖拽、文本框内按 Esc 直接关闭、关闭即销毁所有位图与 GDI 资源
 
 use crate::core::lifecycle::{WM_APP_OCR_CLOSED, WM_APP_OCR_COPY_TEXT};
-use crate::core::theme::{apply_window_chrome, resolve_palette, rgb};
+use crate::core::theme::{apply_window_chrome, resolve_palette, rgb, rgba};
 use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, D2dCanvas, VALIGN_CENTER};
 use crate::modules::capture::pin;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, ID2D1Bitmap,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FONT_CHARSET,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HBRUSH, HDC, HFONT, InvalidateRect,
@@ -16,22 +24,36 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
-    HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CTLCOLORSTATIC,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE, WS_VSCROLL,
+    CS_HREDRAW, CS_VREDRAW, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, GetParent,
+    GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer,
+    LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT, WM_TIMER,
+    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 const OCR_POPUP_CLASS: PCWSTR = w!("SnowAirLite_OcrPopup_v1");
-const POP_W: f32 = 480.0;
-const POP_H: f32 = 344.0;
+const TIMER_COPIED_FLASH: usize = 9;
+const EM_SETSEL: u32 = 0x00B1;
+const SPLIT_W: f32 = 780.0;
+const SPLIT_H: f32 = 480.0;
+const LEFT_PANE_W: f32 = 396.0;
+const SOLO_W: f32 = 460.0;
+const SOLO_H: f32 = 340.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OcrTab {
+    Source,
+    Translate,
+}
 
 pub struct OcrPopupPayload {
     pub title: String,
@@ -39,24 +61,45 @@ pub struct OcrPopupPayload {
     pub translated_text: String,
     /// 可选：按行局部覆盖的原位译文贴图（点击「原位贴屏译文」一键贴回原坐标）
     pub overlay: Option<(i32, i32, u32, u32, Vec<u8>)>,
+    /// 可选：截图原图 (w, h, bgra)，有值时自动启用微信同款左右分栏对照布局
+    pub preview_img: Option<(u32, u32, Vec<u8>)>,
+    /// 首次打开时默认停留在「翻译」页（如纯文本翻译 / 二维码结果）还是「提取文字」页
+    pub default_translate_tab: bool,
+    /// 若为 true（阶段 2 异步译文刷新）且用户已手动关闭弹窗，则静默忽略不再重新弹出
+    pub is_update_only: bool,
 }
 
 struct OcrPopupState {
     hwnd: HWND,
     host_hwnd: HWND,
     canvas: Option<D2dCanvas>,
+    bmp_preview: Option<ID2D1Bitmap>,
     dpi: f32,
     theme_mode: String,
     payload: OcrPopupPayload,
-    src_edit: HWND,
-    dst_edit: HWND,
+    active_tab: OcrTab,
+    is_split: bool,
+    copied_flash: bool,
+    text_edit: HWND,
+    orig_edit_proc: WNDPROC,
     edit_font: HFONT,
-    src_brush: HBRUSH,
-    dst_brush: HBRUSH,
+    edit_brush: HBRUSH,
     brush_is_dark: bool,
 }
 
 impl OcrPopupState {
+    fn win_w(&self) -> f32 {
+        if self.is_split { SPLIT_W } else { SOLO_W }
+    }
+
+    fn win_h(&self) -> f32 {
+        if self.is_split { SPLIT_H } else { SOLO_H }
+    }
+
+    fn right_x(&self) -> f32 {
+        if self.is_split { LEFT_PANE_W } else { 0.0 }
+    }
+
     fn px_to_dip(&self, px: i32) -> f32 {
         px as f32 * 96.0 / self.dpi.max(96.0)
     }
@@ -65,79 +108,126 @@ impl OcrPopupState {
         (dip * self.dpi.max(96.0) / 96.0).round() as i32
     }
 
-    fn ensure_brushes(&mut self, is_dark: bool) {
-        if !self.src_brush.0.is_null() && self.brush_is_dark == is_dark {
+    fn ensure_brush(&mut self, is_dark: bool) {
+        if !self.edit_brush.0.is_null() && self.brush_is_dark == is_dark {
             return;
         }
         unsafe {
-            if !self.src_brush.0.is_null() {
-                let _ = DeleteObject(self.src_brush.into());
+            if !self.edit_brush.0.is_null() {
+                let _ = DeleteObject(self.edit_brush.into());
             }
-            if !self.dst_brush.0.is_null() {
-                let _ = DeleteObject(self.dst_brush.into());
-            }
-            // COLORREF = 0x00BBGGRR
-            let src_col = if is_dark { COLORREF(0x002B_211B) } else { COLORREF(0x00F6_F3F1) };
-            let dst_col = if is_dark { COLORREF(0x003B_281D) } else { COLORREF(0x00FF_F4EB) };
-            self.src_brush = CreateSolidBrush(src_col);
-            self.dst_brush = CreateSolidBrush(dst_col);
+            // 与右侧卡片背景完全融为一体（COLORREF = 0x00BBGGRR）
+            let col = if is_dark { COLORREF(0x0022_1C19) } else { COLORREF(0x00FF_FFFF) };
+            self.edit_brush = CreateSolidBrush(col);
             self.brush_is_dark = is_dark;
         }
     }
 
-    fn sync_edit_texts(&self) {
-        let to_crlf = |s: &str| -> Vec<u16> {
-            s.replace("\r\n", "\n")
-                .replace('\n', "\r\n")
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect()
+    fn ensure_preview_bitmap(&mut self) {
+        if self.bmp_preview.is_some() {
+            return;
+        }
+        let Some((w, h, ref bgra)) = self.payload.preview_img else {
+            return;
+        };
+        if w == 0 || h == 0 || bgra.len() < (w * h * 4) as usize {
+            return;
+        }
+        let Some(c) = &self.canvas else { return };
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
         };
         unsafe {
-            if !self.src_edit.is_invalid() {
-                let w1 = to_crlf(&self.payload.source_text);
-                let _ = SetWindowTextW(self.src_edit, PCWSTR(w1.as_ptr()));
-            }
-            if !self.dst_edit.is_invalid() {
-                let w2 = to_crlf(&self.payload.translated_text);
-                let _ = SetWindowTextW(self.dst_edit, PCWSTR(w2.as_ptr()));
-            }
+            self.bmp_preview = c
+                .rt
+                .CreateBitmap(
+                    D2D_SIZE_U { width: w, height: h },
+                    Some(bgra.as_ptr() as *const std::ffi::c_void),
+                    w * 4,
+                    &props,
+                )
+                .ok();
         }
     }
 
-    fn layout_edits(&self) {
+    fn current_text(&self) -> &str {
+        match self.active_tab {
+            OcrTab::Source => &self.payload.source_text,
+            OcrTab::Translate => &self.payload.translated_text,
+        }
+    }
+
+    fn sync_edit_text(&self) {
+        if self.text_edit.is_invalid() {
+            return;
+        }
+        let wide: Vec<u16> = self
+            .current_text()
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
-            if !self.src_edit.is_invalid() {
-                let _ = MoveWindow(
-                    self.src_edit,
-                    self.dip_to_px(22.0),
-                    self.dip_to_px(70.0),
-                    self.dip_to_px(POP_W - 44.0),
-                    self.dip_to_px(96.0),
-                    true,
-                );
-            }
-            if !self.dst_edit.is_invalid() {
-                let _ = MoveWindow(
-                    self.dst_edit,
-                    self.dip_to_px(22.0),
-                    self.dip_to_px(196.0),
-                    self.dip_to_px(POP_W - 44.0),
-                    self.dip_to_px(92.0),
-                    true,
-                );
+            let _ = SetWindowTextW(self.text_edit, PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    fn layout_edit(&self) {
+        if self.text_edit.is_invalid() {
+            return;
+        }
+        let rx = self.right_x();
+        let rw = self.win_w() - rx;
+        let wh = self.win_h();
+        unsafe {
+            let _ = MoveWindow(
+                self.text_edit,
+                self.dip_to_px(rx + 18.0),
+                self.dip_to_px(56.0),
+                self.dip_to_px(rw - 36.0),
+                self.dip_to_px(wh - 122.0),
+                true,
+            );
+        }
+    }
+
+    fn switch_tab(&mut self, next: OcrTab) {
+        if self.active_tab != next {
+            self.active_tab = next;
+            self.copied_flash = false;
+            self.sync_edit_text();
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_COPIED_FLASH);
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
     }
 
     fn paint(&mut self) {
         let pal = resolve_palette(&self.theme_mode);
-        self.ensure_brushes(pal.is_dark);
+        self.ensure_brush(pal.is_dark);
         if self.canvas.is_none() {
             if let Ok(c) = D2dCanvas::new(self.hwnd, self.dpi) {
                 self.canvas = Some(c);
             }
         }
+        self.ensure_preview_bitmap();
+
+        let ww = self.win_w();
+        let wh = self.win_h();
+        let rx = self.right_x();
+        let is_split = self.is_split;
+        let active_tab = self.active_tab;
+        let has_overlay = self.payload.overlay.is_some();
+        let img_dim = self.payload.preview_img.as_ref().map(|(w, h, _)| (*w, *h));
+        let title_hint = self.payload.title.clone();
+
         let Some(c) = &self.canvas else { return };
 
         unsafe {
@@ -145,81 +235,146 @@ impl OcrPopupState {
             c.rt.Clear(Some(&pal.card_bg));
         }
 
-        c.stroke_rounded_rect(rect(0.5, 0.5, POP_W - 0.5, POP_H - 0.5), 10.0, 1.0, pal.card_border);
+        // ============================================================
+        // 左栏：微信同款原图对照画布（仅截图 OCR 模式）
+        // ============================================================
+        if is_split {
+            let left_bg = if pal.is_dark { rgb(0x111827) } else { rgb(0xF1F5F9) };
+            c.fill_rect(rect(0.0, 0.0, LEFT_PANE_W, wh), left_bg);
 
-        // 标题栏（可拖拽） + 右上角 × 关闭
+            // 左栏顶部轻量标识（同时支持拖拽）
+            c.draw_text(
+                "截图原图对照",
+                &c.font_small,
+                rect(16.0, 10.0, LEFT_PANE_W - 16.0, 36.0),
+                pal.text_muted,
+                ALIGN_LEFT,
+                VALIGN_CENTER,
+            );
+            if let Some((iw, ih)) = img_dim {
+                c.draw_text(
+                    &format!("{iw} × {ih}"),
+                    &c.font_mono,
+                    rect(16.0, wh - 34.0, LEFT_PANE_W - 16.0, wh - 10.0),
+                    pal.text_muted,
+                    ALIGN_CENTER,
+                    VALIGN_CENTER,
+                );
+                if let Some(bmp) = &self.bmp_preview {
+                    let area_w = LEFT_PANE_W - 36.0;
+                    let area_h = wh - 88.0;
+                    let scale = (area_w / iw.max(1) as f32).min(area_h / ih.max(1) as f32).min(1.5);
+                    let dw = iw as f32 * scale;
+                    let dh = ih as f32 * scale;
+                    let dx = (LEFT_PANE_W - dw) * 0.5;
+                    let dy = 44.0 + (area_h - dh) * 0.5;
+                    let dst = rect(dx, dy, dx + dw, dy + dh);
+                    c.fill_rounded_rect(
+                        rect(dx - 2.0, dy + 2.0, dx + dw + 2.0, dy + dh + 5.0),
+                        6.0,
+                        rgba(0x000000, 0.16),
+                    );
+                    unsafe {
+                        c.rt.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    c.stroke_rounded_rect(dst, 2.0, 1.0, pal.card_border);
+                }
+            }
+            c.draw_line(LEFT_PANE_W, 0.0, LEFT_PANE_W, wh, 1.0, pal.divider);
+        }
+
+        // ============================================================
+        // 右栏：微信风顶部「提取文字 | 翻译」标签 + 超大划选文本区 + 底部按钮
+        // ============================================================
+        let tab1_r = rect(rx + 16.0, 8.0, rx + 98.0, 40.0);
+        let tab2_r = rect(rx + 104.0, 8.0, rx + 178.0, 40.0);
+        let tab_accent = rgb(0x07C160); // 微信翠绿指示条
+
+        let is_src = active_tab == OcrTab::Source;
         c.draw_text(
-            &self.payload.title,
-            &c.font_body_medium,
-            rect(14.0, 8.0, POP_W - 76.0, 36.0),
-            pal.accent,
-            ALIGN_LEFT,
+            "提取文字",
+            if is_src { &c.font_body_medium } else { &c.font_body },
+            tab1_r,
+            if is_src { pal.text_primary } else { pal.text_muted },
+            ALIGN_CENTER,
             VALIGN_CENTER,
         );
         c.draw_text(
+            "翻译",
+            if !is_src { &c.font_body_medium } else { &c.font_body },
+            tab2_r,
+            if !is_src { pal.text_primary } else { pal.text_muted },
+            ALIGN_CENTER,
+            VALIGN_CENTER,
+        );
+        let ind = if is_src { tab1_r } else { tab2_r };
+        c.fill_rounded_rect(rect(ind.left + 14.0, 41.0, ind.right - 14.0, 44.0), 1.5, tab_accent);
+
+        // 右上角关闭按钮
+        c.draw_text(
             "Esc  ×",
             &c.font_mono,
-            rect(POP_W - 72.0, 8.0, POP_W - 12.0, 36.0),
+            rect(ww - 74.0, 8.0, ww - 12.0, 40.0),
             pal.text_muted,
             ALIGN_CENTER,
             VALIGN_CENTER,
         );
-        c.draw_line(0.0, 40.0, POP_W, 40.0, 1.0, pal.divider);
+        c.draw_line(rx, 45.0, ww, 45.0, 1.0, pal.divider);
 
-        // 原文区块（可自由鼠标划选局部复制 + 上下滚动）
-        c.draw_text(
-            "识别原文（支持鼠标划选任意片段 Ctrl+C，长文本可滚轮滚动）",
-            &c.font_small,
-            rect(16.0, 44.0, POP_W - 16.0, 62.0),
-            pal.text_muted,
-            ALIGN_LEFT,
-            VALIGN_CENTER,
-        );
-        let src_box = rect(14.0, 64.0, POP_W - 14.0, 172.0);
-        c.fill_rounded_rect(src_box, 8.0, pal.control_bg);
-        c.stroke_rounded_rect(src_box, 8.0, 1.0, pal.control_border);
+        // 底部操作栏（固定高度 56 DIP）
+        let foot_top = wh - 56.0;
+        c.draw_line(rx, foot_top, ww, foot_top, 1.0, pal.divider);
 
-        // 译文 / 解码结果区块
-        c.draw_text(
-            "译文 / 解码结果",
-            &c.font_small,
-            rect(16.0, 174.0, POP_W - 16.0, 190.0),
-            pal.accent,
-            ALIGN_LEFT,
-            VALIGN_CENTER,
-        );
-        let dst_box = rect(14.0, 191.0, POP_W - 14.0, 294.0);
-        c.fill_rounded_rect(dst_box, 8.0, pal.accent_soft_bg);
-        c.stroke_rounded_rect(dst_box, 8.0, 1.0, pal.accent);
+        let by0 = foot_top + 12.0;
+        let by1 = foot_top + 42.0;
 
-        // 底部按钮区：复制原文 | （原位贴屏译文） | 复制译文
-        let by0 = 304.0;
-        let by1 = 334.0;
-
-        let btn_src = rect(14.0, by0, 118.0, by1);
-        c.fill_rounded_rect(btn_src, 7.0, pal.control_bg);
-        c.stroke_rounded_rect(btn_src, 7.0, 1.0, pal.control_border);
-        c.draw_text("复制全文", &c.font_small, btn_src, pal.text_primary, ALIGN_CENTER, VALIGN_CENTER);
-
-        if self.payload.overlay.is_some() {
-            let btn_pin = rect(128.0, by0, 240.0, by1);
-            c.fill_rounded_rect(btn_pin, 7.0, pal.control_bg);
-            c.stroke_rounded_rect(btn_pin, 7.0, 1.0, pal.accent);
-            c.draw_text("原位贴屏译文", &c.font_small, btn_pin, pal.accent, ALIGN_CENTER, VALIGN_CENTER);
+        if has_overlay {
+            let pin_r = rect(rx + 16.0, by0, rx + 124.0, by1);
+            c.fill_rounded_rect(pin_r, 7.0, pal.control_bg);
+            c.stroke_rounded_rect(pin_r, 7.0, 1.0, pal.accent);
+            c.draw_text("原位贴屏译文", &c.font_small, pin_r, pal.accent, ALIGN_CENTER, VALIGN_CENTER);
+        } else {
+            // 左侧显示轻状态（如 正在翻译... / 微软翻译）
+            c.draw_text(
+                &title_hint,
+                &c.font_small,
+                rect(rx + 16.0, by0, ww - 140.0, by1),
+                pal.text_muted,
+                ALIGN_LEFT,
+                VALIGN_CENTER,
+            );
         }
 
-        let btn_copy = rect(POP_W - 134.0, by0, POP_W - 14.0, by1);
-        c.fill_rounded_rect(btn_copy, 7.0, pal.accent);
+        let copy_r = rect(ww - 124.0, by0, ww - 16.0, by1);
+        let copy_bg = if self.copied_flash { rgb(0x059669) } else { tab_accent };
+        let copy_label = if self.copied_flash {
+            "已复制"
+        } else if is_src {
+            "复制全部"
+        } else {
+            "复制译文"
+        };
+        c.fill_rounded_rect(copy_r, 7.0, copy_bg);
         c.draw_text(
-            "复制译文",
+            copy_label,
             &c.font_small,
-            btn_copy,
+            copy_r,
             rgb(0xFFFFFF),
             ALIGN_CENTER,
             VALIGN_CENTER,
         );
 
+        // 整体精致外框
+        c.stroke_rounded_rect(rect(0.5, 0.5, ww - 0.5, wh - 0.5), 10.0, 1.0, pal.card_border);
+
         if unsafe { c.rt.EndDraw(None, None) }.is_err() {
+            self.bmp_preview = None;
             self.canvas = None;
         }
     }
@@ -227,26 +382,24 @@ impl OcrPopupState {
 
 impl Drop for OcrPopupState {
     fn drop(&mut self) {
+        self.bmp_preview = None;
         self.canvas = None;
         unsafe {
             if !self.edit_font.0.is_null() {
                 let _ = DeleteObject(self.edit_font.into());
             }
-            if !self.src_brush.0.is_null() {
-                let _ = DeleteObject(self.src_brush.into());
-            }
-            if !self.dst_brush.0.is_null() {
-                let _ = DeleteObject(self.dst_brush.into());
+            if !self.edit_brush.0.is_null() {
+                let _ = DeleteObject(self.edit_brush.into());
             }
         }
     }
 }
 
-/// 若弹窗已打开则原地无闪烁更新内容（如离线 OCR 先出结果，异步译文到达后再刷新）
+/// 打开或原地无闪烁更新微信风 OCR / 翻译浮窗
 pub fn show(
     host_hwnd: HWND,
     current: &mut Option<HWND>,
-    payload: OcrPopupPayload,
+    mut payload: OcrPopupPayload,
     theme_mode: &str,
 ) {
     if let Some(existing) = *current {
@@ -254,15 +407,33 @@ pub fn show(
             if IsWindow(Some(existing)).as_bool() {
                 let ptr = GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut OcrPopupState;
                 if !ptr.is_null() {
-                    (*ptr).payload = payload;
-                    (*ptr).theme_mode = theme_mode.to_string();
-                    (*ptr).sync_edit_texts();
+                    let st = &mut *ptr;
+                    // 若新 payload 没带图但旧窗口本来有图，保留原图避免闪烁与重绘开销
+                    if payload.preview_img.is_none() && st.payload.preview_img.is_some() {
+                        payload.preview_img = st.payload.preview_img.take();
+                    } else if payload.preview_img.is_some() {
+                        st.bmp_preview = None;
+                    }
+                    let need_sync = match st.active_tab {
+                        OcrTab::Source => st.payload.source_text != payload.source_text,
+                        OcrTab::Translate => st.payload.translated_text != payload.translated_text,
+                    };
+                    st.payload = payload;
+                    st.theme_mode = theme_mode.to_string();
+                    if need_sync {
+                        st.sync_edit_text();
+                    }
                     let _ = InvalidateRect(Some(existing), None, false);
                     return;
                 }
             }
         }
         *current = None;
+    }
+
+    // 阶段 2 后台翻译到达时用户已手动关窗，则静默忽略不再重新打扰
+    if payload.is_update_only {
+        return;
     }
 
     unsafe {
@@ -280,18 +451,30 @@ pub fn show(
         };
         let _ = RegisterClassExW(&wc);
 
+        let is_split = payload.preview_img.is_some();
+        let active_tab = if payload.default_translate_tab {
+            OcrTab::Translate
+        } else {
+            OcrTab::Source
+        };
+        let ww = if is_split { SPLIT_W } else { SOLO_W };
+        let wh = if is_split { SPLIT_H } else { SOLO_H };
+
         let state = Box::new(OcrPopupState {
             hwnd: HWND::default(),
             host_hwnd,
             canvas: None,
+            bmp_preview: None,
             dpi: 96.0,
             theme_mode: theme_mode.to_string(),
             payload,
-            src_edit: HWND::default(),
-            dst_edit: HWND::default(),
+            active_tab,
+            is_split,
+            copied_flash: false,
+            text_edit: HWND::default(),
+            orig_edit_proc: None,
             edit_font: HFONT::default(),
-            src_brush: HBRUSH::default(),
-            dst_brush: HBRUSH::default(),
+            edit_brush: HBRUSH::default(),
             brush_is_dark: false,
         });
         let ptr = Box::into_raw(state);
@@ -299,12 +482,12 @@ pub fn show(
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             OCR_POPUP_CLASS,
-            w!("PrismLite OCR 识字与译文"),
+            w!("PrismLite 提取文字与翻译"),
             WS_POPUP,
             0,
             0,
-            POP_W as i32,
-            POP_H as i32,
+            ww as i32,
+            wh as i32,
             None,
             None,
             Some(hinst.into()),
@@ -317,11 +500,10 @@ pub fn show(
         (*ptr).hwnd = hwnd;
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         (*ptr).dpi = dpi;
-        let w_px = (POP_W * dpi / 96.0).round() as i32;
-        let h_px = (POP_H * dpi / 96.0).round() as i32;
+        let w_px = (ww * dpi / 96.0).round() as i32;
+        let h_px = (wh * dpi / 96.0).round() as i32;
 
-        // 创建两个原生只读可滚动 EDIT 控件（支持鼠标划选任意文字 Ctrl+C 与滚轮滚动）
-        let font_h = -((14.0 * dpi / 96.0).round() as i32);
+        let font_h = -((15.0 * dpi / 96.0).round() as i32);
         let hfont = CreateFontW(
             font_h,
             0,
@@ -348,56 +530,69 @@ pub fn show(
                 | (ES_AUTOVSCROLL as u32)
                 | (ES_READONLY as u32),
         );
-        if let Ok(e1) = CreateWindowExW(
+        if let Ok(ed) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             PCWSTR::null(),
             edit_style,
             0,
             0,
-            100,
-            60,
+            200,
+            200,
             Some(hwnd),
             None,
             Some(hinst.into()),
             None,
         ) {
-            let _ = SendMessageW(e1, WM_SETFONT, Some(WPARAM(hfont.0 as usize)), Some(LPARAM(1)));
-            (*ptr).src_edit = e1;
-        }
-        if let Ok(e2) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            PCWSTR::null(),
-            edit_style,
-            0,
-            0,
-            100,
-            60,
-            Some(hwnd),
-            None,
-            Some(hinst.into()),
-            None,
-        ) {
-            let _ = SendMessageW(e2, WM_SETFONT, Some(WPARAM(hfont.0 as usize)), Some(LPARAM(1)));
-            (*ptr).dst_edit = e2;
+            let _ = SendMessageW(ed, WM_SETFONT, Some(WPARAM(hfont.0 as usize)), Some(LPARAM(1)));
+            let prev = SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_sub_proc as *const () as isize);
+            (*ptr).orig_edit_proc = std::mem::transmute::<isize, WNDPROC>(prev);
+            (*ptr).text_edit = ed;
         }
 
-        (*ptr).layout_edits();
-        (*ptr).sync_edit_texts();
+        (*ptr).layout_edit();
+        (*ptr).sync_edit_text();
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        // 居中弹出，阅读与核对最舒适
         let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
         let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let x = (pt.x + 12).min(sw - w_px - 16).max(16);
-        let y = (pt.y + 12).min(sh - h_px - 48).max(16);
+        let x = ((sw - w_px) / 2).max(16);
+        let y = ((sh - h_px) / 2).max(16);
 
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w_px, h_px, Default::default());
         apply_window_chrome(hwnd, resolve_palette(theme_mode).is_dark);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         *current = Some(hwnd);
+    }
+}
+
+/// 子类化文本框：支持 Esc 一键关闭与 Ctrl+A 全选（与微信 PC 版体验一致）
+unsafe extern "system" fn edit_sub_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let parent = GetParent(hwnd).unwrap_or_default();
+        let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut OcrPopupState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = &mut *ptr;
+        if msg == WM_KEYDOWN {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                let _ = DestroyWindow(parent);
+                return LRESULT(0);
+            }
+            if vk == b'A' as u16 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                return LRESULT(0);
+            }
+        }
+        CallWindowProcW(state.orig_edit_proc, hwnd, msg, wparam, lparam)
     }
 }
 
@@ -423,59 +618,67 @@ unsafe extern "system" fn ocr_wnd_proc(
             WM_ERASEBKGND => LRESULT(1),
             WM_CTLCOLORSTATIC => {
                 let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-                let ctrl = HWND(lparam.0 as *mut std::ffi::c_void);
                 let is_dark = resolve_palette(&state.theme_mode).is_dark;
-                state.ensure_brushes(is_dark);
-                let is_dst = ctrl == state.dst_edit;
+                state.ensure_brush(is_dark);
                 if is_dark {
                     SetTextColor(hdc, COLORREF(0x00F5_F3F2));
-                    SetBkColor(
-                        hdc,
-                        if is_dst { COLORREF(0x003B_281D) } else { COLORREF(0x002B_211B) },
-                    );
+                    SetBkColor(hdc, COLORREF(0x0022_1C19));
                 } else {
                     SetTextColor(hdc, COLORREF(0x001F_1A16));
-                    SetBkColor(
-                        hdc,
-                        if is_dst { COLORREF(0x00FF_F4EB) } else { COLORREF(0x00F6_F3F1) },
-                    );
+                    SetBkColor(hdc, COLORREF(0x00FF_FFFF));
                 }
-                let br = if is_dst { state.dst_brush } else { state.src_brush };
-                LRESULT(br.0 as isize)
+                LRESULT(state.edit_brush.0 as isize)
             }
             WM_KEYDOWN => {
-                if wparam.0 == VK_ESCAPE.0 as usize {
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
                     let _ = DestroyWindow(hwnd);
+                } else if vk == VK_LEFT.0 {
+                    state.switch_tab(OcrTab::Source);
+                } else if vk == VK_RIGHT.0 {
+                    state.switch_tab(OcrTab::Translate);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let x = state.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
                 let y = state.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
-                if y <= 40.0 {
-                    if x >= POP_W - 72.0 {
+                let ww = state.win_w();
+                let wh = state.win_h();
+                let rx = state.right_x();
+
+                // 顶部栏：切换「提取文字 / 翻译」、点击关闭，其余区域拖拽窗口
+                if y <= 45.0 {
+                    if x >= ww - 74.0 {
                         let _ = DestroyWindow(hwnd);
+                    } else if x >= rx + 16.0 && x <= rx + 98.0 {
+                        state.switch_tab(OcrTab::Source);
+                    } else if x >= rx + 104.0 && x <= rx + 178.0 {
+                        state.switch_tab(OcrTab::Translate);
                     } else {
                         let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(2)), Some(LPARAM(0)));
                     }
                     return LRESULT(0);
                 }
-                if (300.0..=338.0).contains(&y) {
-                    if x >= 128.0 && x <= 240.0 {
+
+                // 左栏原图区支持直接拖动整个窗口
+                if state.is_split && x < LEFT_PANE_W {
+                    let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(2)), Some(LPARAM(0)));
+                    return LRESULT(0);
+                }
+
+                // 底部按钮区
+                let foot_top = wh - 56.0;
+                if y >= foot_top + 8.0 && y <= wh - 8.0 {
+                    if x >= rx + 16.0 && x <= rx + 124.0 {
                         if let Some((ox, oy, ow, oh, px)) = state.payload.overlay.take() {
                             pin::create_pin_window(ox, oy, ow as i32, oh as i32, px);
                             let _ = DestroyWindow(hwnd);
                             return LRESULT(0);
                         }
                     }
-                    let copy_text = if x >= POP_W - 138.0 {
-                        Some(state.payload.translated_text.clone())
-                    } else if x <= 122.0 {
-                        Some(state.payload.source_text.clone())
-                    } else {
-                        None
-                    };
-                    if let Some(txt) = copy_text {
+                    if x >= ww - 128.0 && x <= ww - 12.0 {
+                        let txt = state.current_text().to_string();
                         let boxed = Box::into_raw(Box::new(txt));
                         let _ = PostMessageW(
                             Some(state.host_hwnd),
@@ -483,8 +686,18 @@ unsafe extern "system" fn ocr_wnd_proc(
                             WPARAM(boxed as usize),
                             LPARAM(0),
                         );
-                        let _ = DestroyWindow(hwnd);
+                        state.copied_flash = true;
+                        let _ = SetTimer(Some(hwnd), TIMER_COPIED_FLASH, 1500, None);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_COPIED_FLASH {
+                    let _ = KillTimer(Some(hwnd), TIMER_COPIED_FLASH);
+                    state.copied_flash = false;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
             }
