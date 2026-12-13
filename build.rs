@@ -21,7 +21,7 @@ fn main() {
     // 2. 生成 PerMonitorV2 + Win10/11 兼容性 Manifest
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="PrismLite" type="win32"/>
+  <assemblyIdentity version="0.2.0.0" processorArchitecture="amd64" name="PrismLite" type="win32"/>
   <description>PrismLite (棱光) - Ultra-Lightweight Native Rust Utility Suite</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -46,8 +46,8 @@ fn main() {
 1 24 "{}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -60,12 +60,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "jamie-fu (Open Source)\0"
             VALUE "FileDescription", "PrismLite - Ultra-Lightweight Native Rust Desktop Utility Suite\0"
-            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "FileVersion", "0.2.0.0\0"
             VALUE "InternalName", "PrismLite\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 jamie-fu (MIT License)\0"
             VALUE "OriginalFilename", "PrismLite.exe\0"
             VALUE "ProductName", "PrismLite\0"
-            VALUE "ProductVersion", "0.1.0.0\0"
+            VALUE "ProductVersion", "0.2.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

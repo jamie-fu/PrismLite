@@ -1512,7 +1512,7 @@ impl SettingsState {
 
         // 左下角版本与实时工作集
         c.draw_text(
-            "v0.1.0 Lite",
+            "v0.2.0 Lite",
             &c.font_mono,
             rect(20.0, h - 30.0, 120.0, h - 12.0),
             pal.text_muted,

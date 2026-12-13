@@ -98,7 +98,7 @@
 ## 快速使用
 
 ### 方式一：直接下载便携版（推荐）
-1. 前往 [Releases 页面](https://github.com/jamie-fu/PrismLite/releases) 下载最新的 `PrismLite.exe` 或 `PrismLite-v0.1.0-win64-portable.zip`。
+1. 前往 [Releases 页面](https://github.com/jamie-fu/PrismLite/releases) 下载最新的 `PrismLite.exe` 或 `PrismLite-v0.2.0-win64-portable.zip`。
 2. 无需安装、不依赖运行库，**双击 `PrismLite.exe` 即可运行**。
 3. 关闭主窗口后程序自动收缩至系统托盘（内存回落至约 2–5 MB）。
 

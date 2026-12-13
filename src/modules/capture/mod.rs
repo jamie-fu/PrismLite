@@ -37,8 +37,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Z,
+    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_O,
+    VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -130,7 +130,7 @@ impl TbBtn {
             Self::Undo => "撤销 (Ctrl+Z)",
             Self::Pin => "置顶贴图",
             Self::Scroll => "滚动长截图",
-            Self::Ocr => "离线 OCR / 译文",
+            Self::Ocr => "离线 OCR 识字 / 译文 (O)",
             Self::Save => "保存为 PNG",
             Self::Cancel => "取消截图 (Esc)",
             Self::Confirm => "完成并复制 (Enter / 双击)",
@@ -1210,6 +1210,8 @@ unsafe extern "system" fn capture_wnd_proc(
                             state.finish_with(CaptureOutcome::CopyImage { width: w, height: h, bgra });
                         }
                     }
+                } else if vk == VK_O.0 && state.has_sel {
+                    state.handle_tb_click(TbBtn::Ocr);
                 } else if vk == VK_Z.0
                     && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
                 {
