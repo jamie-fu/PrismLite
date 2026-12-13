@@ -12,7 +12,7 @@ pub mod overlay;
 use crate::core::lifecycle::{WM_APP_RECORD_CLOSED, WM_APP_RECORD_SAVED};
 use crate::core::theme::{apply_window_chrome, resolve_palette, rgb};
 use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, D2dCanvas, VALIGN_CENTER};
-use crate::modules::capture::grab_screen_region_bgra;
+use crate::modules::capture::RegionGrabber;
 use crate::modules::record::audio::WasapiCaptureGuard;
 use crate::modules::record::gif_enc::GifRecorder;
 use crate::modules::record::mf_mp4::Mp4SinkWriter;
@@ -146,55 +146,58 @@ impl RecordBarState {
             let fps: u32 = if fmt == RecFormat::Mp4 { 20 } else { 10 };
             let frame_interval = Duration::from_millis(1000 / fps as u64);
 
-            let result: Result<(PathBuf, u64), String> = match fmt {
-                RecFormat::Mp4 => match Mp4SinkWriter::create(&out_path, rw as u32, rh as u32, fps) {
-                    Ok(mut mp4) => {
-                        let mut write_err: Option<String> = None;
-                        let mut frames = 0u64;
-                        while !stop.load(Ordering::Relaxed) {
-                            let t0 = Instant::now();
-                            if let Some(mut frame) = grab_screen_region_bgra(rx, ry, rw, rh) {
-                                if want_ripple {
-                                    tracker.poll_and_render(&mut frame, rx, ry, rw, rh);
+            let result: Result<(PathBuf, u64), String> = match RegionGrabber::new(rx, ry, rw, rh) {
+                None => Err("初始化屏幕抓取器失败".to_string()),
+                Some(mut grabber) => match fmt {
+                    RecFormat::Mp4 => match Mp4SinkWriter::create(&out_path, rw as u32, rh as u32, fps) {
+                        Ok(mut mp4) => {
+                            let mut write_err: Option<String> = None;
+                            let mut frames = 0u64;
+                            while !stop.load(Ordering::Relaxed) {
+                                let t0 = Instant::now();
+                                if let Some(frame) = grabber.grab_mut() {
+                                    if want_ripple {
+                                        tracker.poll_and_render(frame, rx, ry, rw, rh);
+                                    }
+                                    if let Err(e) = mp4.write_bgra_frame(rw as u32, rh as u32, frame) {
+                                        write_err = Some(e);
+                                        break;
+                                    }
+                                    frames += 1;
                                 }
-                                if let Err(e) = mp4.write_bgra_frame(rw as u32, rh as u32, &frame) {
-                                    write_err = Some(e);
-                                    break;
+                                let spent = t0.elapsed();
+                                if spent < frame_interval {
+                                    thread::sleep(frame_interval - spent);
                                 }
-                                frames += 1;
                             }
-                            let spent = t0.elapsed();
-                            if spent < frame_interval {
-                                thread::sleep(frame_interval - spent);
+                            match write_err {
+                                Some(e) => Err(e),
+                                None => mp4.finalize().map(|_| (out_path, frames)),
                             }
                         }
-                        match write_err {
-                            Some(e) => Err(e),
-                            None => mp4.finalize().map(|_| (out_path, frames)),
-                        }
-                    }
-                    Err(e) => Err(e),
-                },
-                RecFormat::Gif => match GifRecorder::create(&out_path, rw as u32, rh as u32, fps) {
-                    Ok(mut gif) => {
-                        let mut frames = 0u64;
-                        while !stop.load(Ordering::Relaxed) {
-                            let t0 = Instant::now();
-                            if let Some(mut frame) = grab_screen_region_bgra(rx, ry, rw, rh) {
-                                if want_ripple {
-                                    tracker.poll_and_render(&mut frame, rx, ry, rw, rh);
+                        Err(e) => Err(e),
+                    },
+                    RecFormat::Gif => match GifRecorder::create(&out_path, rw as u32, rh as u32, fps) {
+                        Ok(mut gif) => {
+                            let mut frames = 0u64;
+                            while !stop.load(Ordering::Relaxed) {
+                                let t0 = Instant::now();
+                                if let Some(frame) = grabber.grab_mut() {
+                                    if want_ripple {
+                                        tracker.poll_and_render(frame, rx, ry, rw, rh);
+                                    }
+                                    let _ = gif.push_bgra_frame(rw as u32, rh as u32, frame);
+                                    frames += 1;
                                 }
-                                let _ = gif.push_bgra_frame(rw as u32, rh as u32, &frame);
-                                frames += 1;
+                                let spent = t0.elapsed();
+                                if spent < frame_interval {
+                                    thread::sleep(frame_interval - spent);
+                                }
                             }
-                            let spent = t0.elapsed();
-                            if spent < frame_interval {
-                                thread::sleep(frame_interval - spent);
-                            }
+                            Ok((out_path, frames))
                         }
-                        Ok((out_path, frames))
-                    }
-                    Err(e) => Err(e),
+                        Err(e) => Err(e),
+                    },
                 },
             };
 

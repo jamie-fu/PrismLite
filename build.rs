@@ -40,9 +40,40 @@ fn main() {
     let manifest_path = out_dir.join("snowair-lite.manifest");
     fs::write(&manifest_path, manifest_xml).expect("写入 manifest 失败");
 
-    // 3. 编写 .rc 并优先用 rc.exe (MSVC) 或 windres.exe (MinGW/GNU) 编译嵌入图标与清单
+    // 3. 编写 .rc（图标 + Manifest + 完整 VERSIONINFO 元数据），兼容 rc.exe (MSVC) 与 windres.exe (MinGW/GNU)
     let rc_content = format!(
-        "1 ICON \"{}\"\n1 24 \"{}\"\n",
+        r#"1 ICON "{}"
+1 24 "{}"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "jamie-fu (Open Source)\0"
+            VALUE "FileDescription", "PrismLite - Ultra-Lightweight Native Rust Desktop Utility Suite\0"
+            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "InternalName", "PrismLite\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 jamie-fu (MIT License)\0"
+            VALUE "OriginalFilename", "PrismLite.exe\0"
+            VALUE "ProductName", "PrismLite\0"
+            VALUE "ProductVersion", "0.1.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#,
         escape_rc_path(&ico_path),
         escape_rc_path(&manifest_path),
     );

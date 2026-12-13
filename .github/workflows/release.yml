@@ -27,8 +27,12 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           if (-not $tag -or $tag -eq "main") { $tag = "v0.1.0" }
+          $zip = "PrismLite-$tag-win64-portable.zip"
           Copy-Item target\release\snowair-lite.exe PrismLite.exe -Force
-          Compress-Archive -Path PrismLite.exe -DestinationPath "PrismLite-$tag-win64-portable.zip" -Force
+          Compress-Archive -Path PrismLite.exe -DestinationPath $zip -Force
+          $h1 = (Get-FileHash PrismLite.exe -Algorithm SHA256).Hash.ToLower()
+          $h2 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          @("$h1  PrismLite.exe", "$h2  $zip") | Set-Content SHA256SUMS.txt -Encoding ASCII
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -36,4 +40,9 @@ jobs:
           files: |
             PrismLite.exe
             PrismLite-*-win64-portable.zip
+            SHA256SUMS.txt
+          body: |
+            ### 说明
+            - 本次安装包由 GitHub Actions 直接从开源代码自动编译生成，可对照 `SHA256SUMS.txt` 校验文件完整性。
+            - 因独立开源项目暂未购买商业代码签名证书，首次运行若触发 Windows SmartScreen 蓝色提醒，点击 **「更多信息」→「仍要运行」** 即可。
           generate_release_notes: true

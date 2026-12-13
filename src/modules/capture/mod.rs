@@ -30,8 +30,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
-    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, GetDIBits,
-    InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
+    GdiFlush, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC,
+    SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -178,11 +179,9 @@ struct CaptureState {
     vw: i32,
     vh: i32,
     screen_bgra: Vec<u8>,
-    dimmed_bgra: Vec<u8>,
     snap_rects: Vec<RECT>,
     canvas: Option<D2dCanvas>,
     bmp_screen: Option<ID2D1Bitmap>,
-    bmp_dimmed: Option<ID2D1Bitmap>,
     // 选区状态（屏幕物理像素坐标 0..vw, 0..vh）
     drag_mode: DragMode,
     has_sel: bool,
@@ -245,10 +244,6 @@ impl CaptureState {
                     self.bmp_screen = c
                         .rt
                         .CreateBitmap(size, Some(self.screen_bgra.as_ptr() as *const _), pitch, &props)
-                        .ok();
-                    self.bmp_dimmed = c
-                        .rt
-                        .CreateBitmap(size, Some(self.dimmed_bgra.as_ptr() as *const _), pitch, &props)
                         .ok();
                 }
                 self.canvas = Some(c);
@@ -481,31 +476,52 @@ impl CaptureState {
         let mut new_hits = Vec::with_capacity(20);
         let mut new_tb_box: Option<D2D_RECT_F> = None;
 
-        // 局部重绘裁剪区（DIP）；None 表示整屏
+        // 局部重绘裁剪区（DIP, 是否需要绘制放大镜）；None 表示整屏
+        // 4 条十字准星细条不再重复绘制 11×7 放大镜，大幅降低鼠标移动 CPU 耗时
         self.last_paint = std::time::Instant::now();
-        let clips: Vec<Option<D2D_RECT_F>> = if self.partial && self.have_frame {
+        let clips: Vec<(Option<D2D_RECT_F>, bool)> = if self.partial && self.have_frame {
             let (vw, vh) = (self.vw, self.vh);
             let rad = (200.0 * scale) as i32;
-            let mut rects = Vec::with_capacity(6);
+            let mut rects: Vec<(RECT, bool)> = Vec::with_capacity(6);
             for (cx, cy) in [self.painted_cur, self.cursor_px] {
-                rects.push(RECT { left: 0, top: cy - 3, right: vw, bottom: cy + 4 });
-                rects.push(RECT { left: cx - 3, top: 0, right: cx + 4, bottom: vh });
-                rects.push(RECT { left: cx - rad, top: cy - rad, right: cx + rad, bottom: cy + rad });
+                rects.push((RECT { left: 0, top: cy - 3, right: vw, bottom: cy + 4 }, false));
+                rects.push((RECT { left: cx - 3, top: 0, right: cx + 4, bottom: vh }, false));
             }
+            rects.push((
+                RECT {
+                    left: self.painted_cur.0 - rad,
+                    top: self.painted_cur.1 - rad,
+                    right: self.painted_cur.0 + rad,
+                    bottom: self.painted_cur.1 + rad,
+                },
+                false,
+            ));
+            rects.push((
+                RECT {
+                    left: self.cursor_px.0 - rad,
+                    top: self.cursor_px.1 - rad,
+                    right: self.cursor_px.0 + rad,
+                    bottom: self.cursor_px.1 + rad,
+                },
+                true,
+            ));
             rects
                 .into_iter()
-                .map(|r| {
-                    Some(rect(
-                        r.left.clamp(0, vw) as f32 / scale,
-                        r.top.clamp(0, vh) as f32 / scale,
-                        r.right.clamp(0, vw) as f32 / scale,
-                        r.bottom.clamp(0, vh) as f32 / scale,
-                    ))
+                .map(|(r, mag)| {
+                    (
+                        Some(rect(
+                            r.left.clamp(0, vw) as f32 / scale,
+                            r.top.clamp(0, vh) as f32 / scale,
+                            r.right.clamp(0, vw) as f32 / scale,
+                            r.bottom.clamp(0, vh) as f32 / scale,
+                        )),
+                        mag,
+                    )
                 })
                 .collect()
         } else {
             self.dirty.clear();
-            vec![None]
+            vec![(None, true)]
         };
         self.partial = false;
         self.painted_cur = self.cursor_px;
@@ -514,16 +530,16 @@ impl CaptureState {
 
         unsafe {
             c.rt.BeginDraw();
-            for clip in clips {
+            for (clip, draw_mag) in clips {
             if let Some(cr) = clip {
                 c.rt.PushAxisAlignedClip(&cr, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
             }
 
-            // 1. 全屏柔和暗幕快照
-            if let Some(dim) = &self.bmp_dimmed {
+            // 1. 直接绘制唯一一份原屏位图（省去整屏 dimmed_bgra 副本，内存峰值减半）
+            if let Some(scr) = &self.bmp_screen {
                 let dst = rect(0.0, 0.0, w_dip, h_dip);
                 c.rt.DrawBitmap(
-                    dim,
+                    scr,
                     Some(&dst),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -531,17 +547,20 @@ impl CaptureState {
                 );
             }
 
-            // 2. 透出高亮选区原图 + 亮框 + 8 个拖拽缩放手柄
+            // 2. 用 4 块半透明暗幕围住高亮选区（未选区时铺单块半透明暗幕）
+            let mask_col = rgba(0x000000, 0.52);
             if sel_w_px > 2 && sel_h_px > 2 {
-                if let Some(scr) = &self.bmp_screen {
-                    let srect = rect(sel_l, sel_t, sel_r, sel_b);
-                    c.rt.DrawBitmap(
-                        scr,
-                        Some(&srect),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                        Some(&srect),
-                    );
+                if sel_t > 0.0 {
+                    c.fill_rect(rect(0.0, 0.0, w_dip, sel_t), mask_col);
+                }
+                if sel_b < h_dip {
+                    c.fill_rect(rect(0.0, sel_b, w_dip, h_dip), mask_col);
+                }
+                if sel_l > 0.0 {
+                    c.fill_rect(rect(0.0, sel_t, sel_l, sel_b), mask_col);
+                }
+                if sel_r < w_dip {
+                    c.fill_rect(rect(sel_r, sel_t, w_dip, sel_b), mask_col);
                 }
 
                 // 实时渲染抗锯齿矢量标注（含真实分块马赛克预览与原位文字光标）
@@ -611,6 +630,8 @@ impl CaptureState {
                 let pill = rect(px, pill_y, px + pill_w, pill_y + 20.0);
                 c.fill_rounded_rect(pill, 4.0, rgba(0x0F172A, 0.84));
                 c.draw_text(&dim_text, &c.font_mono, pill, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
+            } else {
+                c.fill_rect(rect(0.0, 0.0, w_dip, h_dip), mask_col);
             }
 
             // 未确认选区时绘制全屏 1px 十字对齐准星（微信同款）
@@ -646,8 +667,8 @@ impl CaptureState {
                 );
                 new_tb_box = Some(tb_r);
                 new_hits = hits;
-            } else {
-                // 6. 未确认选区时绘制专业 11×7 像素网格放大镜 HUD
+            } else if draw_mag {
+                // 6. 未确认选区时仅在放大镜脏区绘制 1 次 11×7 像素网格放大镜 HUD
                 draw_magnifier_hud(
                     c,
                     &self.screen_bgra,
@@ -670,7 +691,6 @@ impl CaptureState {
             if res.is_err() {
                 self.canvas = None;
                 self.bmp_screen = None;
-                self.bmp_dimmed = None;
                 self.have_frame = false;
             } else {
                 self.have_frame = true;
@@ -685,7 +705,6 @@ impl CaptureState {
 impl Drop for CaptureState {
     fn drop(&mut self) {
         self.bmp_screen = None;
-        self.bmp_dimmed = None;
         self.canvas = None;
     }
 }
@@ -745,6 +764,109 @@ pub fn grab_screen_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>
     }
 }
 
+/// 录屏专用零分配连续抓帧器：一次创建内存 DC 与 DIBSection，每帧仅 BitBlt，退出 Drop 释放
+pub struct RegionGrabber {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    hbm: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    byte_len: usize,
+}
+
+impl RegionGrabber {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(hbm) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(hbm.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return None;
+            }
+            let old = SelectObject(mem_dc, hbm.into());
+            Some(Self {
+                x,
+                y,
+                w,
+                h,
+                screen_dc,
+                mem_dc,
+                hbm,
+                old,
+                bits: bits as *mut u8,
+                byte_len: (w * h * 4) as usize,
+            })
+        }
+    }
+
+    pub fn grab_mut(&mut self) -> Option<&mut [u8]> {
+        unsafe {
+            if BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.w,
+                self.h,
+                Some(self.screen_dc),
+                self.x,
+                self.y,
+                SRCCOPY,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let _ = GdiFlush();
+            Some(std::slice::from_raw_parts_mut(self.bits, self.byte_len))
+        }
+    }
+}
+
+impl Drop for RegionGrabber {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(self.hbm.into());
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(None, self.screen_dc);
+        }
+    }
+}
+
 /// 启动全屏截图或录屏区域框选会话（F1 / F2）
 pub fn start_session(
     host_hwnd: HWND,
@@ -771,13 +893,6 @@ pub fn start_session(
         let Some(screen_bgra) = grab_screen_region_bgra(vx, vy, vw, vh) else {
             return;
         };
-
-        let mut dimmed_bgra = screen_bgra.clone();
-        for chunk in dimmed_bgra.chunks_exact_mut(4) {
-            chunk[0] = ((chunk[0] as u16 * 122) >> 8) as u8;
-            chunk[1] = ((chunk[1] as u16 * 122) >> 8) as u8;
-            chunk[2] = ((chunk[2] as u16 * 122) >> 8) as u8;
-        }
 
         let mut snap_rects: Vec<RECT> = Vec::with_capacity(64);
         let _ = EnumWindows(
@@ -841,11 +956,9 @@ pub fn start_session(
             vw,
             vh,
             screen_bgra,
-            dimmed_bgra,
             snap_rects,
             canvas: None,
             bmp_screen: None,
-            bmp_dimmed: None,
             drag_mode: DragMode::None,
             has_sel: false,
             hover_snap_rect: init_snap,

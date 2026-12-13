@@ -154,7 +154,7 @@ pub fn compose_translation(
             if r - l < 4 || b - t < 6 {
                 continue;
             }
-            let (br, bg, bb) = sample_bg(&dib.bytes().to_vec(), w, h, l, t, r, b);
+            let (br, bg, bb) = sample_bg(bgra, w, h, l, t, r, b);
             let lum = (br as u32 * 299 + bg as u32 * 587 + bb as u32 * 114) / 1000;
             let (fr, fg, fb) = if lum > 140 { (24, 24, 24) } else { (250, 250, 250) };
 

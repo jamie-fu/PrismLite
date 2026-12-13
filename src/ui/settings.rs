@@ -2025,6 +2025,16 @@ pub fn refresh_live(hwnd: HWND, theme_mode: &str) {
     }
 }
 
+/// 仅当设置窗当前处于「屏幕护眼」页时刷新倒计时，避免其他页面每秒无意义全窗重绘
+pub fn refresh_eyecare_tick(hwnd: HWND) {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsState;
+        if !ptr.is_null() && (*ptr).active_tab == NavTab::EyeCare {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 unsafe extern "system" fn translate_edit_proc(
     hwnd: HWND,
     msg: u32,

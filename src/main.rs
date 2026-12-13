@@ -1188,14 +1188,17 @@ unsafe extern "system" fn host_wnd_proc(
                         trim_working_set();
                     }
                 } else if wparam.0 == TIMER_EYECARE_1S_ID {
-                    let cfg = state.config.borrow().clone();
                     let is_rec = state.record_hwnd.is_some();
-                    let tick = state.eye_scheduler.tick_1s(&cfg.eye_care, is_rec);
+                    let tick = {
+                        let cfg = state.config.borrow();
+                        state.eye_scheduler.tick_1s(&cfg.eye_care, is_rec)
+                    };
                     state.sync_eyecare_shared_cells();
                     if let Some(sw) = state.settings_hwnd {
-                        ui::settings::refresh_live(sw, &cfg.theme);
+                        ui::settings::refresh_eyecare_tick(sw);
                     }
                     if tick == SchedulerTick::TriggerPreview {
+                        let cfg = state.config.borrow();
                         eye_preview::show(
                             hwnd,
                             &mut state.eye_preview_hwnd,

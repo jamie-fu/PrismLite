@@ -14,10 +14,13 @@
 
   <p>
     <a href="https://github.com/jamie-fu/PrismLite/releases">📥 下载单文件便携版</a> ·
-    <a href="#界面预览">🖼️ 界面预览</a> ·
+    <a href="#动态演示与界面预览">🎬 动态演示</a> ·
     <a href="#默认快捷键">⌨️ 快捷键</a> ·
     <a href="#致谢与灵感来源">🙏 致谢原作者</a>
   </p>
+
+  <br />
+  <img src="docs/screenshots/demo.gif" alt="PrismLite 动态演示" width="840" />
 </div>
 
 ---
@@ -53,7 +56,7 @@
 
 ---
 
-## 界面预览
+## 动态演示与界面预览
 
 ### 1. 外观主题 & 所见即所得截图工具栏自定义
 支持浅色 / 深色 / 跟随系统 / 暖光护眼四套主题，左侧导航支持 `↑`/`↓` 切换，各页选项卡统一支持 `←`/`→` 切换；截图工具栏每个按钮均可一键开关显隐，即时生效。
@@ -98,6 +101,11 @@
 1. 前往 [Releases 页面](https://github.com/jamie-fu/PrismLite/releases) 下载最新的 `PrismLite.exe` 或 `PrismLite-v0.1.0-win64-portable.zip`。
 2. 无需安装、不依赖运行库，**双击 `PrismLite.exe` 即可运行**。
 3. 关闭主窗口后程序自动收缩至系统托盘（内存回落至约 2–5 MB）。
+
+> **关于 Windows SmartScreen 安全提示说明**
+> - 本项目为纯个人开源软件，尚未购买商业代码签名证书，且包含全局热键、剪贴板监听与屏幕截图功能；首次运行从网络下载的 `.exe` 时，Windows 可能会弹出 SmartScreen 蓝色提示「Windows 已保护你的电脑」。
+> - 点击弹窗中的 **「更多信息」→「仍要运行」** 即可正常使用（或右键文件 → 属性 → 勾选「解除锁定」）。
+> - 所有 Release 产物均由本仓库 [GitHub Actions](.github/workflows/release.yml) 透明编译生成并附带 `SHA256SUMS.txt` 校验值；如对二进制存疑，欢迎随时使用下方命令自行从源码编译。
 
 ### 方式二：从源码编译
 环境要求：Windows 10 1809+ / Windows 11 x64，已安装 Rust (`stable`) 工具链。
