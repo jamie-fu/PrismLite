@@ -1,14 +1,34 @@
 //! 基于 Windows 原生 WinHTTP 的免 Key 在线翻译（零 OpenSSL / reqwest / tokio 依赖）
-//! - 支持微软 Edge 免费翻译 / 谷歌公开接口 / 有道公开接口 / 自动回退
-//! - 支持自动检测语言与指定目标语言（en / ja / ko / fr / de / zh-CN）
+//! - 专为国内直连与全球网络优化，四重免 Key 引擎自动回退：
+//!   1. 微软必应中国 (cn.bing.com/ttranslatev3，国内免代理直连 + 8 分钟 Token 缓存)
+//!   2. 有道翻译 (m.youdao.com/translate，国内毫秒级直连)
+//!   3. MyMemory 开放翻译接口 (api.mymemory.translated.net，免代理兜底)
+//!   4. 谷歌翻译 (clients5.google.com/translate_a/t，海外/代理可用)
 
 use miniserde::json::{self, Value};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, w};
+
+const BROWSER_UA: PCWSTR = w!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+);
+
+#[derive(Clone)]
+struct BingToken {
+    ig: String,
+    key: String,
+    token: String,
+    fetched_at: Instant,
+}
+
+static BING_TOKEN_CACHE: OnceLock<Mutex<Option<BingToken>>> = OnceLock::new();
 
 /// 智能双语互译（含中文译为英文，否则译为简体中文）
 pub fn translate_free(text: &str, preferred_engine: &str) -> Result<String, String> {
@@ -32,25 +52,20 @@ pub fn translate_to_lang(
         return Ok(String::new());
     }
 
-    let order: [&str; 3] = match preferred_engine {
-        "google" => ["google", "microsoft", "youdao"],
-        "youdao" => ["youdao", "google", "microsoft"],
-        _ => ["microsoft", "google", "youdao"],
+    // 优先保证国内免代理直连：必应中国 + 有道排在最前，不让国内用户在被墙节点上干等
+    let order: [&str; 4] = match preferred_engine {
+        "youdao" => ["youdao", "microsoft", "mymemory", "google"],
+        "google" => ["google", "microsoft", "youdao", "mymemory"],
+        _ => ["microsoft", "youdao", "mymemory", "google"],
     };
 
     let mut last_err = String::from("所有免 Key 翻译节点均不可达");
     for engine in order {
         let res = match engine {
-            "microsoft" => translate_microsoft_edge(trimmed, source_lang, target_lang),
-            "google" => translate_google_gtx(trimmed, source_lang, target_lang),
-            "youdao" => {
-                // 有道免费老接口仅对中英互译友好；若目标是日/韩/法/德则优先走谷歌或微软
-                if matches!(target_lang, "en" | "zh" | "zh-CN" | "zh-Hans") {
-                    translate_youdao_free(trimmed)
-                } else {
-                    continue;
-                }
-            }
+            "microsoft" => translate_bing_cn(trimmed, source_lang, target_lang),
+            "youdao" => translate_youdao_mobile(trimmed, source_lang, target_lang),
+            "mymemory" => translate_mymemory(trimmed, source_lang, target_lang),
+            "google" => translate_google_clients5(trimmed, source_lang, target_lang),
             _ => continue,
         };
         match res {
@@ -62,21 +77,81 @@ pub fn translate_to_lang(
     Err(last_err)
 }
 
-fn translate_microsoft_edge(
+/// 1. 微软必应中国 (cn.bing.com/translator -> ttranslatev3)，国内免代理直连、支持全部常用语种
+fn translate_bing_cn(
     text: &str,
     source_lang: &str,
     target_lang: &str,
 ) -> Result<String, String> {
-    let token_bytes = winhttp_request(
-        "edge.microsoft.com",
-        443,
-        "GET",
-        "/translate/auth",
-        None,
-        None,
-    )?;
-    let token = String::from_utf8(token_bytes).map_err(|e| e.to_string())?;
-    let to_lang = match target_lang {
+    let tok = get_or_fetch_bing_token(false)?;
+    match call_bing_ttranslatev3(&tok, text, source_lang, target_lang) {
+        Ok(res) => Ok(res),
+        Err(_) => {
+            // Token 过期时自动刷新重试 1 次
+            let fresh = get_or_fetch_bing_token(true)?;
+            call_bing_ttranslatev3(&fresh, text, source_lang, target_lang)
+        }
+    }
+}
+
+fn get_or_fetch_bing_token(force_refresh: bool) -> Result<BingToken, String> {
+    let lock = BING_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = lock.lock() {
+            if let Some(tok) = guard.as_ref() {
+                if tok.fetched_at.elapsed() < Duration::from_secs(480) {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+    }
+
+    let html_bytes = winhttp_request("cn.bing.com", 443, "GET", "/translator", None, None)?;
+    let html = String::from_utf8_lossy(&html_bytes);
+
+    let ig = extract_between(&html, "IG:\"", "\"")
+        .ok_or_else(|| "必应中国页面未解析到 IG".to_string())?;
+    let helper = extract_between(&html, "params_AbusePreventionHelper = [", "]")
+        .or_else(|| extract_between(&html, "params_AbusePreventionHelper=[", "]"))
+        .ok_or_else(|| "必应中国页面未解析到 Token".to_string())?;
+
+    let mut parts = helper.split(',');
+    let key = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .unwrap_or_default();
+    let token = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .unwrap_or_default();
+    if key.is_empty() || token.is_empty() {
+        return Err("必应中国 Token 参数为空".to_string());
+    }
+
+    let fresh = BingToken {
+        ig: ig.to_string(),
+        key,
+        token,
+        fetched_at: Instant::now(),
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(fresh.clone());
+    }
+    Ok(fresh)
+}
+
+fn call_bing_ttranslatev3(
+    tok: &BingToken,
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    let from = match source_lang {
+        "zh" | "zh-CN" | "zh-Hans" => "zh-Hans",
+        "en" => "en",
+        _ => "auto-detect",
+    };
+    let to = match target_lang {
         "zh" | "zh-CN" | "zh-Hans" => "zh-Hans",
         "ja" => "ja",
         "ko" => "ko",
@@ -84,30 +159,27 @@ fn translate_microsoft_edge(
         "de" => "de",
         _ => "en",
     };
-    let from_part = match source_lang {
-        "zh" | "zh-CN" => "&from=zh-Hans",
-        "en" => "&from=en",
-        _ => "",
-    };
-    let path = format!("/translate?api-version=3.0{from_part}&to={to_lang}");
-    let body = format!("[{{\"Text\":{}}}]", json::to_string(text));
-    let headers = format!(
-        "Authorization: Bearer {}\r\nContent-Type: application/json; charset=utf-8\r\n",
-        token.trim()
+    let path = format!("/ttranslatev3?isVertical=1&&IG={}&IID=translator.5028.1", tok.ig);
+    let form = format!(
+        "fromLang={from}&to={to}&text={}&token={}&key={}",
+        url_encode(text),
+        url_encode(&tok.token),
+        url_encode(&tok.key)
     );
+    let headers = "Content-Type: application/x-www-form-urlencoded\r\nReferer: https://cn.bing.com/translator\r\n";
     let resp = winhttp_request(
-        "api-edge.cognitive.microsofttranslator.com",
+        "cn.bing.com",
         443,
         "POST",
         &path,
-        Some(&headers),
-        Some(body.as_bytes()),
+        Some(headers),
+        Some(form.as_bytes()),
     )?;
     let resp_str = String::from_utf8(resp).map_err(|e| e.to_string())?;
     let Value::Array(arr) =
-        json::from_str::<Value>(&resp_str).map_err(|_| "解析微软翻译 JSON 失败")?
+        json::from_str::<Value>(&resp_str).map_err(|_| "解析必应中国翻译 JSON 失败")?
     else {
-        return Err("微软翻译响应格式异常".to_string());
+        return Err("必应中国翻译返回异常格式".to_string());
     };
     if let Some(Value::Object(first)) = arr.first() {
         if let Some(Value::Array(trs)) = first.get("translations") {
@@ -118,16 +190,111 @@ fn translate_microsoft_edge(
             }
         }
     }
-    Err("微软翻译未返回译文".to_string())
+    Err("必应中国未返回译文".to_string())
 }
 
-fn translate_google_gtx(
+/// 2. 有道翻译移动极速接口 (m.youdao.com/translate)，国内 ~250ms 直连免代理
+fn translate_youdao_mobile(
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    let src_is_zh = matches!(source_lang, "zh" | "zh-CN" | "zh-Hans")
+        || (source_lang == "auto" && has_cjk(text));
+    let ty = match (src_is_zh, target_lang) {
+        (true, "en") => "ZH_CN2EN",
+        (true, "ja") => "ZH_CN2JA",
+        (true, "ko") => "ZH_CN2KR",
+        (true, "fr") => "ZH_CN2FR",
+        (false, "zh" | "zh-CN" | "zh-Hans") => "AUTO",
+        _ => "AUTO",
+    };
+    let form = format!("inputtext={}&type={ty}", url_encode(text));
+    let headers = "Content-Type: application/x-www-form-urlencoded\r\nReferer: https://m.youdao.com/translate\r\n";
+    let resp = winhttp_request(
+        "m.youdao.com",
+        443,
+        "POST",
+        "/translate",
+        Some(headers),
+        Some(form.as_bytes()),
+    )?;
+    let html = String::from_utf8_lossy(&resp);
+    let ul = extract_between(&html, "<ul id=\"translateResult\">", "</ul>")
+        .ok_or_else(|| "有道翻译未找到结果区块".to_string())?;
+
+    let mut lines = Vec::new();
+    let mut rest = ul;
+    while let Some(i) = rest.find("<li>") {
+        let after = &rest[i + 4..];
+        let Some(end) = after.find("</li>") else {
+            break;
+        };
+        let item = decode_html_entities(after[..end].trim());
+        if !item.is_empty() {
+            lines.push(item);
+        }
+        rest = &after[end + 5..];
+    }
+    if lines.is_empty() {
+        Err("有道翻译未返回译文".to_string())
+    } else {
+        Ok(lines.join("\n"))
+    }
+}
+
+/// 3. MyMemory 开放翻译 API（国内免代理可直连兜底）
+fn translate_mymemory(
     text: &str,
     source_lang: &str,
     target_lang: &str,
 ) -> Result<String, String> {
     let sl = match source_lang {
-        "zh" | "zh-CN" => "zh-CN",
+        "zh" | "zh-CN" | "zh-Hans" => "zh-CN",
+        "en" => "en",
+        _ => if has_cjk(text) { "zh-CN" } else { "en" },
+    };
+    let tl = match target_lang {
+        "zh" | "zh-CN" | "zh-Hans" => "zh-CN",
+        "ja" => "ja",
+        "ko" => "ko",
+        "fr" => "fr",
+        "de" => "de",
+        _ => "en",
+    };
+    let clipped: String = text.chars().take(480).collect();
+    let path = format!(
+        "/get?q={}&langpair={}%7C{}",
+        url_encode(&clipped),
+        sl,
+        tl
+    );
+    let resp = winhttp_request("api.mymemory.translated.net", 443, "GET", &path, None, None)?;
+    let resp_str = String::from_utf8(resp).map_err(|e| e.to_string())?;
+    let Value::Object(root) =
+        json::from_str::<Value>(&resp_str).map_err(|_| "解析 MyMemory JSON 失败")?
+    else {
+        return Err("MyMemory 响应格式异常".to_string());
+    };
+    if let Some(Value::Object(rd)) = root.get("responseData") {
+        if let Some(Value::String(out)) = rd.get("translatedText") {
+            let clean = out.trim();
+            if !clean.is_empty() && !clean.starts_with("MYMEMORY WARNING") {
+                return Ok(clean.to_string());
+            }
+        }
+    }
+    Err("MyMemory 未返回译文".to_string())
+}
+
+/// 4. 谷歌翻译 clients5 接口（Chrome 扩展端点，比 gtx 更不易 429）
+fn translate_google_clients5(
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    let sl = match source_lang {
+        "zh" | "zh-CN" | "zh-Hans" => "zh-CN",
         "en" => "en",
         _ => "auto",
     };
@@ -140,63 +307,35 @@ fn translate_google_gtx(
         _ => "en",
     };
     let path = format!(
-        "/translate_a/single?client=gtx&sl={sl}&tl={tl}&dt=t&q={}",
+        "/translate_a/t?client=dict-chrome-ex&sl={sl}&tl={tl}&q={}",
         url_encode(text)
     );
-    let resp = winhttp_request("translate.googleapis.com", 443, "GET", &path, None, None)?;
+    let resp = winhttp_request("clients5.google.com", 443, "GET", &path, None, None)?;
     let resp_str = String::from_utf8(resp).map_err(|e| e.to_string())?;
     let Value::Array(root) =
         json::from_str::<Value>(&resp_str).map_err(|_| "解析谷歌翻译 JSON 失败")?
     else {
         return Err("谷歌翻译响应格式异常".to_string());
     };
-    let mut out = String::new();
-    if let Some(Value::Array(segments)) = root.first() {
-        for seg in segments {
-            if let Value::Array(pair) = seg {
+    // 兼容 [["translated", "src_lang"]] 与 ["translated"] 两种响应形态
+    if let Some(first) = root.first() {
+        match first {
+            Value::Array(pair) => {
                 if let Some(Value::String(s)) = pair.first() {
-                    out.push_str(s);
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        Err("谷歌翻译未返回译文".to_string())
-    } else {
-        Ok(out)
-    }
-}
-
-fn translate_youdao_free(text: &str) -> Result<String, String> {
-    let path = format!("/translate?&doctype=json&type=AUTO&i={}", url_encode(text));
-    let resp = winhttp_request("fanyi.youdao.com", 443, "GET", &path, None, None)?;
-    let resp_str = String::from_utf8(resp).map_err(|e| e.to_string())?;
-    let Value::Object(root) =
-        json::from_str::<Value>(&resp_str).map_err(|_| "解析有道翻译 JSON 失败")?
-    else {
-        return Err("有道翻译响应格式异常".to_string());
-    };
-    let mut out = String::new();
-    if let Some(Value::Array(lines)) = root.get("translateResult") {
-        for line in lines {
-            if let Value::Array(items) = line {
-                for item in items {
-                    if let Value::Object(o) = item {
-                        if let Some(Value::String(tgt)) = o.get("tgt") {
-                            out.push_str(tgt);
-                        }
+                    if !s.trim().is_empty() {
+                        return Ok(s.clone());
                     }
                 }
-                out.push('\n');
             }
+            Value::String(s) => {
+                if !s.trim().is_empty() {
+                    return Ok(s.clone());
+                }
+            }
+            _ => {}
         }
     }
-    let out = out.trim().to_string();
-    if out.is_empty() {
-        Err("有道翻译未返回译文".to_string())
-    } else {
-        Ok(out)
-    }
+    Err("谷歌翻译未返回译文".to_string())
 }
 
 fn winhttp_request(
@@ -214,7 +353,7 @@ fn winhttp_request(
 
     unsafe {
         let h_session = WinHttpOpen(
-            w!("SnowAirLite/0.1"),
+            BROWSER_UA,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -223,7 +362,7 @@ fn winhttp_request(
         if h_session.is_null() {
             return Err("WinHttpOpen 失败".to_string());
         }
-        // 严格限制超时（DNS 2.5s / 连接 3s / 发送 3s / 接收 4.5s），避免不可达节点卡死几十秒
+        // 严格限制超时（DNS 2.5s / 连接 3s / 发送 3s / 接收 4.5s）
         let _ = WinHttpSetTimeouts(h_session, 2500, 3000, 3000, 4500);
 
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
@@ -260,8 +399,21 @@ fn winhttp_request(
         .is_ok()
             && WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_ok();
 
-        let mut out = Vec::new();
+        let mut status_code: u32 = 0;
         if ok {
+            let mut sz = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut std::ffi::c_void),
+                &mut sz,
+                std::ptr::null_mut(),
+            );
+        }
+
+        let mut out = Vec::new();
+        if ok && (200..300).contains(&status_code) {
             loop {
                 let mut avail = 0u32;
                 if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
@@ -281,7 +433,7 @@ fn winhttp_request(
                     break;
                 }
                 out.extend_from_slice(&chunk[..read as usize]);
-                if out.len() > 512 * 1024 {
+                if out.len() > 2 * 1024 * 1024 {
                     break;
                 }
             }
@@ -291,12 +443,31 @@ fn winhttp_request(
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);
 
-        if ok && !out.is_empty() {
+        if ok && (200..300).contains(&status_code) && !out.is_empty() {
             Ok(out)
+        } else if ok && status_code != 0 {
+            Err(format!("HTTP {status_code}"))
         } else {
             Err("网络请求超时或无响应".to_string())
         }
     }
+}
+
+fn extract_between<'a>(hay: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let i = hay.find(start)?;
+    let rest = &hay[i + start.len()..];
+    let j = rest.find(end)?;
+    Some(&rest[..j])
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
 }
 
 pub fn has_cjk(s: &str) -> bool {
@@ -313,4 +484,29 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore] // 需联网运行：cargo test live_china_translators_work -- --ignored --nocapture
+    fn live_china_translators_work() {
+        let bing_en = translate_bing_cn("今天下午三点开会评审方案", "auto", "en");
+        println!("BingCN zh->en: {bing_en:?}");
+        assert!(bing_en.is_ok(), "BingCN zh->en failed: {bing_en:?}");
+
+        let bing_zh = translate_bing_cn("Hello world, PrismLite is super fast.", "auto", "zh-CN");
+        println!("BingCN en->zh: {bing_zh:?}");
+        assert!(bing_zh.is_ok(), "BingCN en->zh failed: {bing_zh:?}");
+
+        let yd_en = translate_youdao_mobile("今天下午三点开会评审方案", "auto", "en");
+        println!("Youdao zh->en: {yd_en:?}");
+        assert!(yd_en.is_ok(), "Youdao zh->en failed: {yd_en:?}");
+
+        let yd_zh = translate_youdao_mobile("Hello world", "auto", "zh-CN");
+        println!("Youdao en->zh: {yd_zh:?}");
+        assert!(yd_zh.is_ok(), "Youdao en->zh failed: {yd_zh:?}");
+    }
 }
