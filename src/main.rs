@@ -396,15 +396,23 @@ impl HostState {
             let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
             let qr_hit = qr::decode_qr_from_bgra(width, height, &bgra);
-            let ocr_res = winrt_ocr::recognize_bgra(width, height, &bgra).ok();
-            let ocr_text = ocr_res
-                .as_ref()
-                .map(|r| r.full_text.clone())
-                .unwrap_or_default();
-            let boxes = ocr_res.map(|r| r.boxes).unwrap_or_default();
+            let ocr_call = winrt_ocr::recognize_bgra(width, height, &bgra);
+            let (ocr_text, boxes, ocr_err) = match ocr_call {
+                Ok(r) => (r.full_text, r.boxes, None),
+                Err(e) => (String::new(), Vec::new(), Some(e.to_string())),
+            };
 
-            let payload = if let Some(qr_val) = qr_hit {
-                OcrPopupPayload {
+            let post = |payload: OcrPopupPayload| unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(host_raw as *mut std::ffi::c_void)),
+                    WM_APP_OCR_READY,
+                    WPARAM(Box::into_raw(Box::new(payload)) as usize),
+                    LPARAM(0),
+                );
+            };
+
+            if let Some(qr_val) = qr_hit {
+                post(OcrPopupPayload {
                     title: "离线二维码解码成功".to_string(),
                     source_text: if ocr_text.is_empty() {
                         format!("识别尺寸 {width}×{height}")
@@ -413,81 +421,64 @@ impl HostState {
                     },
                     translated_text: qr_val,
                     overlay: None,
-                }
+                });
             } else if !ocr_text.trim().is_empty() {
-                // 逐行翻译：整体翻译后按行拆分，行数不一致则逐行兜底（最多 40 行）
-                let (translated, line_tr) = {
-                    let joined = boxes
+                // 阶段 1：离线 OCR 毫秒级直出弹窗（绝不让用户干等网络翻译！）
+                post(OcrPopupPayload {
+                    title: "离线 OCR 识别完成 · 正在翻译...".to_string(),
+                    source_text: ocr_text.clone(),
+                    translated_text: "正在联网翻译，可直接点击左下角「复制原文」...".to_string(),
+                    overlay: None,
+                });
+
+                // 阶段 2：单次批量翻译（严格 3~5s 超时，绝不循环 40 次阻塞）
+                let joined = if !boxes.is_empty() {
+                    boxes
                         .iter()
                         .map(|b| b.text.replace('\n', " "))
                         .collect::<Vec<_>>()
-                        .join("\n");
-                    let whole = translator::translate_free(&ocr_text, &engine);
-                    let mut per_line: Option<Vec<String>> = None;
-                    if origin.is_some() && !boxes.is_empty() && boxes.len() <= 40 {
-                        if let Ok(t) = translator::translate_free(&joined, &engine) {
-                            let v: Vec<String> = t.lines().map(|s| s.to_string()).collect();
-                            if v.len() == boxes.len() {
-                                per_line = Some(v);
-                            }
-                        }
-                        if per_line.is_none() {
-                            let v: Vec<String> = boxes
-                                .iter()
-                                .map(|b| {
-                                    translator::translate_free(&b.text, &engine)
-                                        .unwrap_or_default()
-                                })
-                                .collect();
-                            if v.iter().any(|s| !s.trim().is_empty()) {
-                                per_line = Some(v);
-                            }
-                        }
-                    }
-                    let text = match whole {
-                        Ok(t) => t,
-                        Err(e) => match &per_line {
-                            Some(v) => v.join("\n"),
-                            None => format!("离线 OCR 完成（在线翻译不可达：{e}）"),
-                        },
-                    };
-                    (text, per_line)
+                        .join("\n")
+                } else {
+                    ocr_text.clone()
                 };
-                let overlay_img = match (origin, line_tr) {
-                    (Some((ox, oy)), Some(v)) => {
-                        overlay::compose_translation(width, height, &bgra, &boxes, &v)
-                            .map(|px| (ox, oy, width, height, px))
+                let (translated, overlay_img) = match translator::translate_free(&joined, &engine) {
+                    Ok(t) => {
+                        let line_vec: Vec<String> = t.lines().map(|s| s.to_string()).collect();
+                        let ov = match origin {
+                            Some((ox, oy)) if !boxes.is_empty() && line_vec.len() == boxes.len() => {
+                                overlay::compose_translation(width, height, &bgra, &boxes, &line_vec)
+                                    .map(|px| (ox, oy, width, height, px))
+                            }
+                            _ => None,
+                        };
+                        (t, ov)
                     }
-                    _ => None,
+                    Err(e) => (format!("离线识字已完成（在线翻译暂不可达：{e}）"), None),
                 };
-                OcrPopupPayload {
+
+                post(OcrPopupPayload {
                     title: format!("WinRT 离线 OCR + 译文（{engine}）"),
                     source_text: ocr_text,
                     translated_text: translated,
                     overlay: overlay_img,
-                }
+                });
             } else {
-                OcrPopupPayload {
+                let reason = match ocr_err {
+                    Some(e) => format!("系统 OCR 引擎初始化异常：{e}\n请检查 Windows 是否已安装中文/英文 OCR 语言包。"),
+                    None => "未在选区中检测到可识别的文字或二维码（建议适当扩大文字周围留白后重试）。".to_string(),
+                };
+                post(OcrPopupPayload {
                     title: "离线 OCR / 二维码".to_string(),
-                    source_text: format!("区域 {width}×{height}"),
-                    translated_text: "未在选区中检测到可识别的文字或二维码。".to_string(),
+                    source_text: format!("选区 {width}×{height}"),
+                    translated_text: reason,
                     overlay: None,
-                }
-            };
+                });
+            }
 
             if com_ok {
                 unsafe {
                     CoUninitialize();
                 }
-            }
-
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(host_raw as *mut std::ffi::c_void)),
-                    WM_APP_OCR_READY,
-                    WPARAM(Box::into_raw(Box::new(payload)) as usize),
-                    LPARAM(0),
-                );
             }
         });
     }
@@ -1100,16 +1091,9 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_APP_OCR_READY => {
                 if wparam.0 != 0 {
-                    let mut payload = Box::from_raw(wparam.0 as *mut OcrPopupPayload);
-                    if let Some((ox, oy, ow, oh, px)) = payload.overlay.take() {
-                        capture::pin::create_pin_window(ox, oy, ow as i32, oh as i32, px);
-                        if let Some(t) = &state.tray {
-                            t.show_balloon("原位译文", "译文已覆盖在原位置，双击或 Esc 关闭");
-                        }
-                    } else {
-                        let theme = state.config.borrow().theme.clone();
-                        ocr_popup::show(hwnd, &mut state.ocr_popup_hwnd, *payload, &theme);
-                    }
+                    let payload = Box::from_raw(wparam.0 as *mut OcrPopupPayload);
+                    let theme = state.config.borrow().theme.clone();
+                    ocr_popup::show(hwnd, &mut state.ocr_popup_hwnd, *payload, &theme);
                 }
                 LRESULT(0)
             }

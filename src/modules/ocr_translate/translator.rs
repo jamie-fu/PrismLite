@@ -6,7 +6,7 @@ use miniserde::json::{self, Value};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, w};
 
@@ -223,6 +223,8 @@ fn winhttp_request(
         if h_session.is_null() {
             return Err("WinHttpOpen 失败".to_string());
         }
+        // 严格限制超时（DNS 2.5s / 连接 3s / 发送 3s / 接收 4.5s），避免不可达节点卡死几十秒
+        let _ = WinHttpSetTimeouts(h_session, 2500, 3000, 3000, 4500);
 
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
         if h_connect.is_null() {
