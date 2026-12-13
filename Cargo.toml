@@ -1,0 +1,70 @@
+[package]
+name = "snowair-lite"
+version = "0.1.0"
+edition = "2024"
+description = "极低内存纯 Windows 原生 Rust 效率工具箱（截图/录屏/5条剪切板/护眼/极速找文件/离线OCR与译文）"
+build = "build.rs"
+
+[dependencies]
+# 严禁引入 Electron / WebView2 / Tauri / egui / tokio / reqwest 等重型框架
+# 仅按需勾选最小 Win32 / WinRT 原生特性集
+windows = { version = "0.60", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 极简低体积辅助库（无 FFmpeg / OpenCV / serde_json 膨胀）
+miniserde = "0.1"
+gif = "0.13"
+rqrr = { version = "0.9", default-features = false }
+
+[profile.release]
+opt-level = "z"        # 优先二进制体积最小化
+lto = "fat"            # 跨 crate 全局链接时死代码消除
+codegen-units = 1      # 最大化优化与内联裁剪
+panic = "abort"        # 移除栈展开表，显著缩小体积
+strip = "symbols"      # 剥离调试符号

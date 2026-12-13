@@ -1,0 +1,7 @@
+/target
+/dist
+Cargo.lock
+config.json
+.cache/
+*.pdb
+*.log

@@ -1,0 +1,2213 @@
+//! M5 截图总控模块 (F1) —— Direct2D 纯矢量图标化专业截图体验
+//! - 瞬时冻结虚拟桌面（BitBlt 抓帧）+ 窗口矩形自动吸附 + 11×7 真实像素网格放大镜 (按 C 取色)
+//! - 8 手柄精确拖拽缩放选区（带真实双向光标）+ 拖拽移动 + 方向键逐像素微调 + 双击选区复制
+//! - 纯矢量抗锯齿图标浮动工具栏（悬停精致中文 Tooltip）：
+//!   矩形 / 箭头 / 画笔 / 真实分块马赛克 / T 文字原位输入 / 4 色调色点 / 撤销 | 贴图 / 长截图 / OCR译文 / 保存 | 取消 × / 复制 ✓
+//! - 关闭即 DestroyWindow + Drop 全部位图与 Direct2D 资源
+
+pub mod annotate;
+pub mod magnifier;
+pub mod pin;
+pub mod scroll;
+
+use crate::config::ToolbarConfig;
+use crate::core::lifecycle::{WM_APP_CAPTURE_CLOSED, WM_APP_CAPTURE_RESULT};
+use crate::core::theme::{Palette, resolve_palette, rgb, rgba};
+use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, D2dCanvas, VALIGN_CENTER};
+use crate::gfx::wic;
+use crate::modules::capture::annotate::{AnnotationStack, Stroke, ToolKind};
+use std::mem::size_of;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, ID2D1Bitmap,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, GetDIBits,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP, VK_Z,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EnumWindows, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HCURSOR,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic,
+    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+const CAPTURE_CLASS: PCWSTR = w!("SnowAirLite_CaptureOverlay_v1");
+const COLOR_SWATCHES: [u32; 6] = [0xEF4444, 0xF59E0B, 0x2563EB, 0x07C160, 0x111827, 0xFFFFFF];
+const THICKNESS_LEVELS: [i32; 3] = [2, 3, 6];
+
+/// 启动用途：普通截图 vs 录屏区域框选（学原版 F2 先框选再录）
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CapturePurpose {
+    Screenshot,
+    RecordPick,
+}
+
+/// 截图/框选完成后回传给主控窗口的动作载荷
+pub enum CaptureOutcome {
+    CopyImage { width: u32, height: u32, bgra: Vec<u8> },
+    PickColor(String),
+    SavedFile(PathBuf),
+    SendToOcr { x: i32, y: i32, width: u32, height: u32, bgra: Vec<u8> },
+    StartRecordRegion { x: i32, y: i32, w: i32, h: i32 },
+}
+
+const FONT_SIZE_LEVELS: [i32; 4] = [14, 18, 24, 32];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TbBtn {
+    Rect,
+    Ellipse,
+    Arrow,
+    Brush,
+    Mosaic,
+    Text,
+    Number,
+    Eraser,
+    Thickness(i32),
+    TextBold,
+    TextItalic,
+    FontSize(i32),
+    Color(usize),
+    Undo,
+    Pin,
+    Scroll,
+    Ocr,
+    Save,
+    Cancel,
+    Confirm,
+}
+
+impl TbBtn {
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Rect => "矩形标注",
+            Self::Ellipse => "椭圆标注",
+            Self::Arrow => "箭头标注",
+            Self::Brush => "画笔涂鸦",
+            Self::Mosaic => "马赛克打码",
+            Self::Text => "文字标注（点击输入，Enter 确认）",
+            Self::Number => "序号圆标（点击自动递增 ①②③）",
+            Self::Eraser => "橡皮擦（点击或拖过标注即可删除）",
+            Self::Thickness(2) => "细线宽",
+            Self::Thickness(3) => "中线宽",
+            Self::Thickness(_) => "粗线宽",
+            Self::TextBold => "加粗 (B)",
+            Self::TextItalic => "斜体 (I)",
+            Self::FontSize(14) => "小号字 (14px)",
+            Self::FontSize(18) => "中号字 (18px)",
+            Self::FontSize(24) => "大号字 (24px)",
+            Self::FontSize(_) => "特大号 (32px)",
+            Self::Color(0) => "朱红",
+            Self::Color(1) => "琥珀黄",
+            Self::Color(2) => "科技蓝",
+            Self::Color(3) => "微信绿",
+            Self::Color(4) => "纯黑",
+            Self::Color(_) => "纯白",
+            Self::Undo => "撤销 (Ctrl+Z)",
+            Self::Pin => "置顶贴图",
+            Self::Scroll => "滚动长截图",
+            Self::Ocr => "离线 OCR / 译文",
+            Self::Save => "保存为 PNG",
+            Self::Cancel => "取消截图 (Esc)",
+            Self::Confirm => "完成并复制 (Enter / 双击)",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TbHit {
+    rect: D2D_RECT_F,
+    btn: TbBtn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeHandle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode {
+    None,
+    Selecting,
+    MovingSel { ox: i32, oy: i32, orig: RECT },
+    ResizingSel { handle: ResizeHandle, orig: RECT },
+    DrawingStroke,
+}
+
+struct CaptureState {
+    hwnd: HWND,
+    host_hwnd: HWND,
+    purpose: CapturePurpose,
+    save_dir: PathBuf,
+    theme_mode: String,
+    double_click_copy: bool,
+    toolbar_cfg: ToolbarConfig,
+    dpi: f32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    screen_bgra: Vec<u8>,
+    dimmed_bgra: Vec<u8>,
+    snap_rects: Vec<RECT>,
+    canvas: Option<D2dCanvas>,
+    bmp_screen: Option<ID2D1Bitmap>,
+    bmp_dimmed: Option<ID2D1Bitmap>,
+    // 选区状态（屏幕物理像素坐标 0..vw, 0..vh）
+    drag_mode: DragMode,
+    has_sel: bool,
+    hover_snap_rect: Option<RECT>,
+    sel_start: (i32, i32),
+    sel_rect: RECT,
+    cursor_px: (i32, i32),
+    /// 局部重绘：鼠标移动取色阶段只重绘十字线与放大镜，避免每次全屏软件渲染（2K/4K 下会拖死主线程）
+    partial: bool,
+    dirty: Vec<RECT>,
+    have_frame: bool,
+    painted_cur: (i32, i32),
+    last_paint: std::time::Instant,
+    timer_pending: bool,
+    // 工具栏交互状态（DIP 坐标）
+    tb_hits: Vec<TbHit>,
+    tb_box_dip: Option<D2D_RECT_F>,
+    hover_btn: Option<TbBtn>,
+    // 标注与原位文字输入
+    ann: AnnotationStack,
+    editing_text_idx: Option<usize>,
+    // 光标句柄集合
+    cur_cross: HCURSOR,
+    cur_hand: HCURSOR,
+    cur_move: HCURSOR,
+    cur_arrow: HCURSOR,
+    cur_ibeam: HCURSOR,
+    cur_nwse: HCURSOR,
+    cur_nesw: HCURSOR,
+    cur_ns: HCURSOR,
+    cur_we: HCURSOR,
+}
+
+impl CaptureState {
+    fn scale(&self) -> f32 {
+        self.dpi.max(96.0) / 96.0
+    }
+
+    fn px_to_dip(&self, px: i32) -> f32 {
+        px as f32 / self.scale()
+    }
+
+    fn ensure_gpu_bitmaps(&mut self) {
+        if self.canvas.is_none() {
+            if let Ok(c) = D2dCanvas::new(self.hwnd, self.dpi) {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: self.dpi,
+                    dpiY: self.dpi,
+                };
+                let size = D2D_SIZE_U {
+                    width: self.vw as u32,
+                    height: self.vh as u32,
+                };
+                let pitch = (self.vw * 4) as u32;
+                unsafe {
+                    self.bmp_screen = c
+                        .rt
+                        .CreateBitmap(size, Some(self.screen_bgra.as_ptr() as *const _), pitch, &props)
+                        .ok();
+                    self.bmp_dimmed = c
+                        .rt
+                        .CreateBitmap(size, Some(self.dimmed_bgra.as_ptr() as *const _), pitch, &props)
+                        .ok();
+                }
+                self.canvas = Some(c);
+            }
+        }
+    }
+
+    fn normalized_sel(&self) -> RECT {
+        RECT {
+            left: self.sel_rect.left.min(self.sel_rect.right).clamp(0, self.vw),
+            top: self.sel_rect.top.min(self.sel_rect.bottom).clamp(0, self.vh),
+            right: self.sel_rect.left.max(self.sel_rect.right).clamp(0, self.vw),
+            bottom: self.sel_rect.top.max(self.sel_rect.bottom).clamp(0, self.vh),
+        }
+    }
+
+    /// 命中检测整条边框 ±7px 环带与 4 个角点（对标原版 CutMask::hitTest 手感）
+    fn hit_resize_handle(&self, x: i32, y: i32) -> Option<ResizeHandle> {
+        if !self.has_sel {
+            return None;
+        }
+        let s = self.normalized_sel();
+        let tol = (7.0 * self.scale()).round() as i32;
+        if x < s.left - tol || x > s.right + tol || y < s.top - tol || y > s.bottom + tol {
+            return None;
+        }
+        let near_l = (x - s.left).abs() <= tol;
+        let near_r = (x - s.right).abs() <= tol;
+        let near_t = (y - s.top).abs() <= tol;
+        let near_b = (y - s.bottom).abs() <= tol;
+
+        match (near_l, near_r, near_t, near_b) {
+            (true, _, true, _) => Some(ResizeHandle::NW),
+            (_, true, true, _) => Some(ResizeHandle::NE),
+            (_, true, _, true) => Some(ResizeHandle::SE),
+            (true, _, _, true) => Some(ResizeHandle::SW),
+            (true, _, _, _) => Some(ResizeHandle::W),
+            (_, true, _, _) => Some(ResizeHandle::E),
+            (_, _, true, _) => Some(ResizeHandle::N),
+            (_, _, _, true) => Some(ResizeHandle::S),
+            _ => None,
+        }
+    }
+
+    fn commit_text_edit(&mut self) {
+        if let Some(idx) = self.editing_text_idx.take() {
+            if idx < self.ann.strokes.len() && self.ann.strokes[idx].text.trim().is_empty() {
+                self.ann.strokes.remove(idx);
+            }
+        }
+    }
+
+    fn crop_composited(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let r = self.normalized_sel();
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w < 2 || h < 2 {
+            return None;
+        }
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        let src_stride = (self.vw * 4) as usize;
+        let dst_stride = (w * 4) as usize;
+        for row in 0..h as usize {
+            let s_off = (r.top as usize + row) * src_stride + (r.left as usize) * 4;
+            let d_off = row * dst_stride;
+            out[d_off..d_off + dst_stride]
+                .copy_from_slice(&self.screen_bgra[s_off..s_off + dst_stride]);
+        }
+        self.ann.composite_onto_bgra(&mut out, w, h, r.left, r.top);
+        Some((w as u32, h as u32, out))
+    }
+
+    fn finish_with(&self, outcome: CaptureOutcome) {
+        let ptr = Box::into_raw(Box::new(outcome));
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.host_hwnd),
+                WM_APP_CAPTURE_RESULT,
+                WPARAM(ptr as usize),
+                LPARAM(0),
+            );
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn handle_tb_click(&mut self, btn: TbBtn) {
+        self.commit_text_edit();
+        match btn {
+            TbBtn::Rect => toggle_tool(&mut self.ann.active_tool, ToolKind::Rect),
+            TbBtn::Ellipse => toggle_tool(&mut self.ann.active_tool, ToolKind::Ellipse),
+            TbBtn::Arrow => toggle_tool(&mut self.ann.active_tool, ToolKind::Arrow),
+            TbBtn::Brush => toggle_tool(&mut self.ann.active_tool, ToolKind::Brush),
+            TbBtn::Mosaic => toggle_tool(&mut self.ann.active_tool, ToolKind::Mosaic),
+            TbBtn::Text => toggle_tool(&mut self.ann.active_tool, ToolKind::Text),
+            TbBtn::Number => toggle_tool(&mut self.ann.active_tool, ToolKind::Number),
+            TbBtn::Eraser => toggle_tool(&mut self.ann.active_tool, ToolKind::Eraser),
+            TbBtn::Thickness(t) => {
+                self.ann.active_thickness = t;
+            }
+            TbBtn::TextBold => {
+                self.ann.active_bold = !self.ann.active_bold;
+                if let Some(idx) = self.editing_text_idx {
+                    if let Some(s) = self.ann.strokes.get_mut(idx) {
+                        s.bold = self.ann.active_bold;
+                    }
+                }
+            }
+            TbBtn::TextItalic => {
+                self.ann.active_italic = !self.ann.active_italic;
+                if let Some(idx) = self.editing_text_idx {
+                    if let Some(s) = self.ann.strokes.get_mut(idx) {
+                        s.italic = self.ann.active_italic;
+                    }
+                }
+            }
+            TbBtn::FontSize(sz) => {
+                self.ann.active_font_size = sz;
+                if let Some(idx) = self.editing_text_idx {
+                    if let Some(s) = self.ann.strokes.get_mut(idx) {
+                        s.font_size = sz;
+                    }
+                }
+            }
+            TbBtn::Color(i) => {
+                self.ann.active_color = COLOR_SWATCHES[i % COLOR_SWATCHES.len()];
+                if let Some(idx) = self.editing_text_idx {
+                    if let Some(s) = self.ann.strokes.get_mut(idx) {
+                        s.color = self.ann.active_color;
+                    }
+                }
+            }
+            TbBtn::Undo => self.ann.undo(),
+            TbBtn::Pin => {
+                if let Some((w, h, bgra)) = self.crop_composited() {
+                    let r = self.normalized_sel();
+                    let sx = self.vx + r.left;
+                    let sy = self.vy + r.top;
+                    unsafe {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
+                    pin::create_pin_window(sx, sy, w as i32, h as i32, bgra);
+                }
+                return;
+            }
+            TbBtn::Scroll => {
+                let r = self.normalized_sel();
+                let sx = self.vx + r.left;
+                let sy = self.vy + r.top;
+                let sw = r.right - r.left;
+                let sh = r.bottom - r.top;
+                let host_raw = self.host_hwnd.0 as isize;
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if let Some((w, h, bgra)) =
+                        scroll::capture_scrolling_region(sx, sy, sw, sh, grab_screen_region_bgra)
+                    {
+                        let ptr = Box::into_raw(Box::new(CaptureOutcome::CopyImage {
+                            width: w,
+                            height: h,
+                            bgra,
+                        }));
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(host_raw as *mut std::ffi::c_void)),
+                                WM_APP_CAPTURE_RESULT,
+                                WPARAM(ptr as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+                return;
+            }
+            TbBtn::Ocr => {
+                if let Some((w, h, bgra)) = self.crop_composited() {
+                    let r = self.normalized_sel();
+                    let (ox, oy) = (self.vx + r.left, self.vy + r.top);
+                    self.finish_with(CaptureOutcome::SendToOcr { x: ox, y: oy, width: w, height: h, bgra });
+                }
+                return;
+            }
+            TbBtn::Save => {
+                if let Some((w, h, bgra)) = self.crop_composited() {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let path = self.save_dir.join(format!("Capture_{ts}.png"));
+                    if wic::save_bgra_to_png(&path, w, h, &bgra).is_ok() {
+                        self.finish_with(CaptureOutcome::SavedFile(path));
+                    }
+                }
+                return;
+            }
+            TbBtn::Cancel => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return;
+            }
+            TbBtn::Confirm => {
+                if let Some((w, h, bgra)) = self.crop_composited() {
+                    self.finish_with(CaptureOutcome::CopyImage { width: w, height: h, bgra });
+                }
+                return;
+            }
+        }
+        unsafe {
+            self.partial = false; let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn paint(&mut self) {
+        self.ensure_gpu_bitmaps();
+        let pal = resolve_palette(&self.theme_mode);
+        let scale = self.scale();
+        let w_dip = self.vw as f32 / scale;
+        let h_dip = self.vh as f32 / scale;
+        let sel = self.normalized_sel();
+        let sel_l = sel.left as f32 / scale;
+        let sel_t = sel.top as f32 / scale;
+        let sel_r = sel.right as f32 / scale;
+        let sel_b = sel.bottom as f32 / scale;
+        let sel_w_px = sel.right - sel.left;
+        let sel_h_px = sel.bottom - sel.top;
+
+        let mut new_hits = Vec::with_capacity(20);
+        let mut new_tb_box: Option<D2D_RECT_F> = None;
+
+        // 局部重绘裁剪区（DIP）；None 表示整屏
+        self.last_paint = std::time::Instant::now();
+        let clips: Vec<Option<D2D_RECT_F>> = if self.partial && self.have_frame {
+            let (vw, vh) = (self.vw, self.vh);
+            let rad = (200.0 * scale) as i32;
+            let mut rects = Vec::with_capacity(6);
+            for (cx, cy) in [self.painted_cur, self.cursor_px] {
+                rects.push(RECT { left: 0, top: cy - 3, right: vw, bottom: cy + 4 });
+                rects.push(RECT { left: cx - 3, top: 0, right: cx + 4, bottom: vh });
+                rects.push(RECT { left: cx - rad, top: cy - rad, right: cx + rad, bottom: cy + rad });
+            }
+            rects
+                .into_iter()
+                .map(|r| {
+                    Some(rect(
+                        r.left.clamp(0, vw) as f32 / scale,
+                        r.top.clamp(0, vh) as f32 / scale,
+                        r.right.clamp(0, vw) as f32 / scale,
+                        r.bottom.clamp(0, vh) as f32 / scale,
+                    ))
+                })
+                .collect()
+        } else {
+            self.dirty.clear();
+            vec![None]
+        };
+        self.partial = false;
+        self.painted_cur = self.cursor_px;
+
+        let Some(c) = &self.canvas else { return };
+
+        unsafe {
+            c.rt.BeginDraw();
+            for clip in clips {
+            if let Some(cr) = clip {
+                c.rt.PushAxisAlignedClip(&cr, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+
+            // 1. 全屏柔和暗幕快照
+            if let Some(dim) = &self.bmp_dimmed {
+                let dst = rect(0.0, 0.0, w_dip, h_dip);
+                c.rt.DrawBitmap(
+                    dim,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    Some(&dst),
+                );
+            }
+
+            // 2. 透出高亮选区原图 + 亮框 + 8 个拖拽缩放手柄
+            if sel_w_px > 2 && sel_h_px > 2 {
+                if let Some(scr) = &self.bmp_screen {
+                    let srect = rect(sel_l, sel_t, sel_r, sel_b);
+                    c.rt.DrawBitmap(
+                        scr,
+                        Some(&srect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        Some(&srect),
+                    );
+                }
+
+                // 实时渲染抗锯齿矢量标注（含真实分块马赛克预览与原位文字光标）
+                for (i, s) in self.ann.strokes.iter().enumerate() {
+                    let is_editing = self.editing_text_idx == Some(i);
+                    draw_stroke_d2d(
+                        c,
+                        s,
+                        scale,
+                        &self.screen_bgra,
+                        self.vw,
+                        self.vh,
+                        is_editing,
+                    );
+                }
+
+                // 选区外框（微信翠绿 #07C160 或 SnowAir 蓝 #38BDF8，贴边内缩防止裁剪）
+                let is_wechat = self.toolbar_cfg.style != "prism";
+                let frame_col = if is_wechat { rgb(0x07C160) } else { rgb(0x38BDF8) };
+                let bl = sel_l.max(1.2);
+                let bt = sel_t.max(1.2);
+                let br = sel_r.min((w_dip - 1.2).max(bl + 1.0));
+                let bb = sel_b.min((h_dip - 1.2).max(bt + 1.0));
+                c.stroke_rounded_rect(
+                    rect(bl - 1.0, bt - 1.0, br + 1.0, bb + 1.0),
+                    0.0,
+                    1.0,
+                    rgba(0xFFFFFF, 0.55),
+                );
+                c.stroke_rounded_rect(rect(bl, bt, br, bb), 0.0, 1.8, frame_col);
+
+                // 8 个微信风格实心小方点缩放手柄
+                if self.has_sel {
+                    let mx = (sel_l + sel_r) * 0.5;
+                    let my = (sel_t + sel_b) * 0.5;
+                    let handles = [
+                        (sel_l, sel_t),
+                        (mx, sel_t),
+                        (sel_r, sel_t),
+                        (sel_r, my),
+                        (sel_r, sel_b),
+                        (mx, sel_b),
+                        (sel_l, sel_b),
+                        (sel_l, my),
+                    ];
+                    for (hx, hy) in handles {
+                        let hr = rect(hx - 3.5, hy - 3.5, hx + 3.5, hy + 3.5);
+                        c.fill_rounded_rect(hr, 1.0, rgb(0xFFFFFF));
+                        c.stroke_rounded_rect(hr, 1.0, 1.2, frame_col);
+                    }
+                }
+
+                // 左上角精简尺寸胶囊（微信同款紧凑尺寸标签）
+                let pill_y = if sel_t >= 28.0 { sel_t - 24.0 } else { sel_t + 6.0 };
+                let (sx0, sy0) = (self.vx + sel.left, self.vy + sel.top);
+                let dim_text = if self.purpose == CapturePurpose::RecordPick && !self.has_sel {
+                    format!("{sel_w_px} × {sel_h_px}  ·  框选录屏区域（Enter 全屏）")
+                } else {
+                    format!("X:{sx0}  Y:{sy0}   {sel_w_px}×{sel_h_px} px")
+                };
+                let pill_w = if self.purpose == CapturePurpose::RecordPick && !self.has_sel {
+                    268.0
+                } else {
+                    200.0
+                };
+                let px = sel_l.clamp(6.0, (w_dip - pill_w - 6.0).max(6.0));
+                let pill = rect(px, pill_y, px + pill_w, pill_y + 20.0);
+                c.fill_rounded_rect(pill, 4.0, rgba(0x0F172A, 0.84));
+                c.draw_text(&dim_text, &c.font_mono, pill, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
+            }
+
+            // 未确认选区时绘制全屏 1px 十字对齐准星（微信同款）
+            if !self.has_sel && !matches!(self.drag_mode, DragMode::Selecting) {
+                let gx = self.cursor_px.0 as f32 / scale;
+                let gy = self.cursor_px.1 as f32 / scale;
+                let guide_col = if self.toolbar_cfg.style != "prism" {
+                    rgba(0x07C160, 0.55)
+                } else {
+                    rgba(0x38BDF8, 0.55)
+                };
+                c.draw_line(0.0, gy, w_dip, gy, 1.0, guide_col);
+                c.draw_line(gx, 0.0, gx, h_dip, 1.0, guide_col);
+            }
+
+            // 5. 选区确认后绘制纯矢量图标浮动工具栏（完全遵循外观页的显隐/尺寸/对齐配置）
+            if self.has_sel
+                && !matches!(self.drag_mode, DragMode::Selecting)
+                && self.purpose == CapturePurpose::Screenshot
+            {
+                let (tb_r, hits) = draw_icon_toolbar(
+                    c,
+                    &pal,
+                    w_dip,
+                    h_dip,
+                    sel_l,
+                    sel_t,
+                    sel_r,
+                    sel_b,
+                    &self.ann,
+                    self.hover_btn,
+                    &self.toolbar_cfg,
+                );
+                new_tb_box = Some(tb_r);
+                new_hits = hits;
+            } else {
+                // 6. 未确认选区时绘制专业 11×7 像素网格放大镜 HUD
+                draw_magnifier_hud(
+                    c,
+                    &self.screen_bgra,
+                    self.vw,
+                    self.vh,
+                    self.cursor_px.0,
+                    self.cursor_px.1,
+                    scale,
+                    w_dip,
+                    h_dip,
+                );
+            }
+
+            if clip.is_some() {
+                c.rt.PopAxisAlignedClip();
+            }
+            }
+
+            let res = c.rt.EndDraw(None, None);
+            if res.is_err() {
+                self.canvas = None;
+                self.bmp_screen = None;
+                self.bmp_dimmed = None;
+                self.have_frame = false;
+            } else {
+                self.have_frame = true;
+            }
+        }
+
+        self.tb_hits = new_hits;
+        self.tb_box_dip = new_tb_box;
+    }
+}
+
+impl Drop for CaptureState {
+    fn drop(&mut self) {
+        self.bmp_screen = None;
+        self.bmp_dimmed = None;
+        self.canvas = None;
+    }
+}
+
+fn toggle_tool(slot: &mut ToolKind, target: ToolKind) {
+    *slot = if *slot == target {
+        ToolKind::Select
+    } else {
+        target
+    };
+}
+
+/// 抓取虚拟桌面或指定矩形区域 Top-Down 32bpp BGRA
+pub fn grab_screen_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let hbm = CreateCompatibleBitmap(screen_dc, w, h);
+        let old = SelectObject(mem_dc, hbm.into());
+        let _ = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, SRCCOPY);
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let lines = GetDIBits(
+            mem_dc,
+            hbm,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        if lines > 0 { Some(buf) } else { None }
+    }
+}
+
+/// 启动全屏截图或录屏区域框选会话（F1 / F2）
+pub fn start_session(
+    host_hwnd: HWND,
+    current: &mut Option<HWND>,
+    purpose: CapturePurpose,
+    save_dir: PathBuf,
+    theme_mode: &str,
+    double_click_copy: bool,
+    toolbar_cfg: ToolbarConfig,
+) {
+    if let Some(hwnd) = current.take() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
+
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+        let Some(screen_bgra) = grab_screen_region_bgra(vx, vy, vw, vh) else {
+            return;
+        };
+
+        let mut dimmed_bgra = screen_bgra.clone();
+        for chunk in dimmed_bgra.chunks_exact_mut(4) {
+            chunk[0] = ((chunk[0] as u16 * 122) >> 8) as u8;
+            chunk[1] = ((chunk[1] as u16 * 122) >> 8) as u8;
+            chunk[2] = ((chunk[2] as u16 * 122) >> 8) as u8;
+        }
+
+        let mut snap_rects: Vec<RECT> = Vec::with_capacity(64);
+        let _ = EnumWindows(
+            Some(enum_win_cb),
+            LPARAM(&mut snap_rects as *mut Vec<RECT> as isize),
+        );
+        for r in &mut snap_rects {
+            r.left -= vx;
+            r.top -= vy;
+            r.right -= vx;
+            r.bottom -= vy;
+        }
+
+        let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else {
+            return;
+        };
+        let cur_cross = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
+        let cur_hand = LoadCursorW(None, IDC_HAND).unwrap_or(cur_cross);
+        let cur_move = LoadCursorW(None, IDC_SIZEALL).unwrap_or(cur_cross);
+        let cur_arrow = LoadCursorW(None, IDC_ARROW).unwrap_or(cur_cross);
+        let cur_ibeam = LoadCursorW(None, IDC_IBEAM).unwrap_or(cur_cross);
+        let cur_nwse = LoadCursorW(None, IDC_SIZENWSE).unwrap_or(cur_cross);
+        let cur_nesw = LoadCursorW(None, IDC_SIZENESW).unwrap_or(cur_cross);
+        let cur_ns = LoadCursorW(None, IDC_SIZENS).unwrap_or(cur_cross);
+        let cur_we = LoadCursorW(None, IDC_SIZEWE).unwrap_or(cur_cross);
+
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(capture_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: cur_cross,
+            lpszClassName: CAPTURE_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let mut pt = POINT {
+            x: vx + vw / 2,
+            y: vy + vh / 2,
+        };
+        let _ = GetCursorPos(&mut pt);
+        let init_cx = (pt.x - vx).clamp(0, vw - 1);
+        let init_cy = (pt.y - vy).clamp(0, vh - 1);
+        let init_snap = snap_rects
+            .iter()
+            .find(|r| init_cx >= r.left && init_cx <= r.right && init_cy >= r.top && init_cy <= r.bottom)
+            .copied();
+
+        let state = Box::new(CaptureState {
+            hwnd: HWND::default(),
+            host_hwnd,
+            purpose,
+            save_dir,
+            theme_mode: theme_mode.to_string(),
+            double_click_copy,
+            toolbar_cfg,
+            dpi: 96.0,
+            vx,
+            vy,
+            vw,
+            vh,
+            screen_bgra,
+            dimmed_bgra,
+            snap_rects,
+            canvas: None,
+            bmp_screen: None,
+            bmp_dimmed: None,
+            drag_mode: DragMode::None,
+            has_sel: false,
+            hover_snap_rect: init_snap,
+            sel_start: (0, 0),
+            sel_rect: init_snap.unwrap_or_default(),
+            cursor_px: (init_cx, init_cy),
+            partial: false,
+            dirty: Vec::new(),
+            have_frame: false,
+            painted_cur: (init_cx, init_cy),
+            last_paint: std::time::Instant::now(),
+            timer_pending: false,
+            tb_hits: Vec::new(),
+            tb_box_dip: None,
+            hover_btn: None,
+            ann: AnnotationStack::new(),
+            editing_text_idx: None,
+            cur_cross,
+            cur_hand,
+            cur_move,
+            cur_arrow,
+            cur_ibeam,
+            cur_nwse,
+            cur_nesw,
+            cur_ns,
+            cur_we,
+        });
+        let ptr = Box::into_raw(state);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            CAPTURE_CLASS,
+            w!("SnowAirLite 截图"),
+            WS_POPUP,
+            vx,
+            vy,
+            vw,
+            vh,
+            None,
+            None,
+            Some(hinst.into()),
+            Some(ptr as *const std::ffi::c_void),
+        ) else {
+            drop(Box::from_raw(ptr));
+            return;
+        };
+
+        (*ptr).hwnd = hwnd;
+        (*ptr).dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), vx, vy, vw, vh, Default::default());
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        *current = Some(hwnd);
+    }
+}
+
+unsafe extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // 过滤悬浮工具窗口（避免吸附到隐形 ToolWindow）
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        // 过滤 Win10/11 被 DWM 隐藏的 UWP / 其他虚拟桌面 Cloaked 窗口
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        // 过滤自身进程窗口
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return BOOL(1);
+        }
+
+        // 过滤桌面壁纸/图标层与任务栏壳窗口，避免整块桌面被吸附成全屏无暗幕状态
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return BOOL(1);
+            }
+        }
+
+        let mut r = RECT::default();
+        let got_rect = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut std::ffi::c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            || GetWindowRect(hwnd, &mut r).is_ok();
+
+        if got_rect
+            && r.right - r.left > 48
+            && r.bottom - r.top > 48
+        {
+            let list = &mut *(lparam.0 as *mut Vec<RECT>);
+            list.push(r);
+        }
+        BOOL(1)
+    }
+}
+
+unsafe extern "system" fn capture_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CaptureState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = &mut *ptr;
+
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => {
+                let x_dip = state.px_to_dip(state.cursor_px.0);
+                let y_dip = state.px_to_dip(state.cursor_px.1);
+                let in_tb = state
+                    .tb_box_dip
+                    .is_some_and(|r| pt_in_rect(x_dip, y_dip, r));
+                let cur = if state.hover_btn.is_some() {
+                    state.cur_hand
+                } else if in_tb {
+                    state.cur_arrow
+                } else if let Some(h) = state.hit_resize_handle(state.cursor_px.0, state.cursor_px.1) {
+                    match h {
+                        ResizeHandle::NW | ResizeHandle::SE => state.cur_nwse,
+                        ResizeHandle::NE | ResizeHandle::SW => state.cur_nesw,
+                        ResizeHandle::N | ResizeHandle::S => state.cur_ns,
+                        ResizeHandle::E | ResizeHandle::W => state.cur_we,
+                    }
+                } else if state.has_sel && state.ann.active_tool == ToolKind::Text {
+                    state.cur_ibeam
+                } else if state.has_sel && state.ann.active_tool == ToolKind::Select {
+                    let s = state.normalized_sel();
+                    let (cx, cy) = state.cursor_px;
+                    if cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom {
+                        state.cur_move
+                    } else {
+                        state.cur_cross
+                    }
+                } else {
+                    state.cur_cross
+                };
+                SetCursor(Some(cur));
+                LRESULT(1)
+            }
+            WM_CHAR => {
+                if let Some(idx) = state.editing_text_idx {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control() {
+                            if let Some(st) = state.ann.strokes.get_mut(idx) {
+                                st.text.push(ch);
+                                { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                // 原位文字输入模式优先处理退格 / Enter / Esc
+                if let Some(idx) = state.editing_text_idx {
+                    if vk == VK_BACK.0 {
+                        if let Some(st) = state.ann.strokes.get_mut(idx) {
+                            st.text.pop();
+                            { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                        }
+                        return LRESULT(0);
+                    } else if vk == VK_RETURN.0 || vk == VK_ESCAPE.0 {
+                        state.commit_text_edit();
+                        { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                        return LRESULT(0);
+                    }
+                    return LRESULT(0);
+                }
+
+                if vk == VK_ESCAPE.0 {
+                    let _ = DestroyWindow(hwnd);
+                } else if vk == VK_C.0 && !state.has_sel {
+                    let (r, g, b) = magnifier::sample_rgb(
+                        &state.screen_bgra,
+                        state.vw,
+                        state.vh,
+                        state.cursor_px.0,
+                        state.cursor_px.1,
+                    );
+                    state.finish_with(CaptureOutcome::PickColor(magnifier::format_hex(r, g, b)));
+                } else if vk == VK_RETURN.0 {
+                    if state.purpose == CapturePurpose::RecordPick {
+                        if state.has_sel {
+                            let r = state.normalized_sel();
+                            state.finish_with(CaptureOutcome::StartRecordRegion {
+                                x: state.vx + r.left,
+                                y: state.vy + r.top,
+                                w: (r.right - r.left).max(64),
+                                h: (r.bottom - r.top).max(64),
+                            });
+                        } else {
+                            // 未框选直接 Enter：全屏录制
+                            state.finish_with(CaptureOutcome::StartRecordRegion {
+                                x: state.vx,
+                                y: state.vy,
+                                w: state.vw,
+                                h: state.vh,
+                            });
+                        }
+                    } else if state.has_sel {
+                        if let Some((w, h, bgra)) = state.crop_composited() {
+                            state.finish_with(CaptureOutcome::CopyImage { width: w, height: h, bgra });
+                        }
+                    }
+                } else if vk == VK_Z.0
+                    && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                {
+                    state.ann.undo();
+                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                } else if state.has_sel
+                    && matches!(vk, x if x == VK_LEFT.0 || x == VK_RIGHT.0 || x == VK_UP.0 || x == VK_DOWN.0)
+                {
+                    // 方向键 1px 精调选区位置
+                    let (dx, dy) = if vk == VK_LEFT.0 {
+                        (-1, 0)
+                    } else if vk == VK_RIGHT.0 {
+                        (1, 0)
+                    } else if vk == VK_UP.0 {
+                        (0, -1)
+                    } else {
+                        (0, 1)
+                    };
+                    let s = state.normalized_sel();
+                    let w = s.right - s.left;
+                    let h = s.bottom - s.top;
+                    let nl = (s.left + dx).clamp(0, (state.vw - w).max(0));
+                    let nt = (s.top + dy).clamp(0, (state.vh - h).max(0));
+                    state.sel_rect = RECT {
+                        left: nl,
+                        top: nt,
+                        right: nl + w,
+                        bottom: nt + h,
+                    };
+                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if state.editing_text_idx.is_some() {
+                    state.commit_text_edit();
+                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                } else if state.has_sel {
+                    state.has_sel = false;
+                    state.ann.strokes.clear();
+                    state.ann.active_tool = ToolKind::Select;
+                    state.hover_btn = None;
+                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let x_dip = state.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
+                let y_dip = state.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                if state
+                    .tb_box_dip
+                    .is_some_and(|r| pt_in_rect(x_dip, y_dip, r))
+                {
+                    return LRESULT(0);
+                }
+                state.commit_text_edit();
+                if state.has_sel && state.double_click_copy {
+                    if let Some((w, h, bgra)) = state.crop_composited() {
+                        state.finish_with(CaptureOutcome::CopyImage { width: w, height: h, bgra });
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x_dip = state.px_to_dip(x);
+                let y_dip = state.px_to_dip(y);
+
+                // 1. 优先命中图标工具栏
+                if let Some(hit) = state
+                    .tb_hits
+                    .iter()
+                    .find(|h| pt_in_rect(x_dip, y_dip, h.rect))
+                    .copied()
+                {
+                    state.handle_tb_click(hit.btn);
+                    return LRESULT(0);
+                }
+                if state
+                    .tb_box_dip
+                    .is_some_and(|r| pt_in_rect(x_dip, y_dip, r))
+                {
+                    return LRESULT(0);
+                }
+
+                // 2. 8 手柄精确拖拽缩放（任何工具下拖角点都能微调选区！）
+                if let Some(handle) = state.hit_resize_handle(x, y) {
+                    state.commit_text_edit();
+                    state.drag_mode = DragMode::ResizingSel {
+                        handle,
+                        orig: state.normalized_sel(),
+                    };
+                    return LRESULT(0);
+                }
+
+                // 3. 已确认选区时的标注或平移
+                if state.has_sel {
+                    state.commit_text_edit();
+                    let s = state.normalized_sel();
+                    let in_sel = x >= s.left && x <= s.right && y >= s.top && y <= s.bottom;
+                    if state.ann.active_tool == ToolKind::Text && in_sel {
+                        state.ann.strokes.push(Stroke {
+                            kind: ToolKind::Text,
+                            color: state.ann.active_color,
+                            thickness: state.ann.active_thickness,
+                            points: vec![(x, y)],
+                            text: String::new(),
+                            number: 0,
+                            bold: state.ann.active_bold,
+                            italic: state.ann.active_italic,
+                            font_size: state.ann.active_font_size,
+                        });
+                        state.editing_text_idx = Some(state.ann.strokes.len() - 1);
+                    } else if state.ann.active_tool == ToolKind::Number && in_sel {
+                        let num = state.ann.next_number();
+                        state.ann.strokes.push(Stroke {
+                            kind: ToolKind::Number,
+                            color: state.ann.active_color,
+                            thickness: state.ann.active_thickness,
+                            points: vec![(x, y)],
+                            text: String::new(),
+                            number: num,
+                            bold: false,
+                            italic: false,
+                            font_size: 20,
+                        });
+                    } else if state.ann.active_tool == ToolKind::Eraser {
+                        if in_sel {
+                            state.ann.erase_at(x, y);
+                        }
+                    } else if state.ann.active_tool != ToolKind::Select {
+                        state.drag_mode = DragMode::DrawingStroke;
+                        state.ann.strokes.push(Stroke {
+                            kind: state.ann.active_tool,
+                            color: state.ann.active_color,
+                            thickness: state.ann.active_thickness,
+                            points: vec![(x, y)],
+                            text: String::new(),
+                            number: 0,
+                            bold: false,
+                            italic: false,
+                            font_size: 20,
+                        });
+                    } else if in_sel {
+                        state.drag_mode = DragMode::MovingSel {
+                            ox: x,
+                            oy: y,
+                            orig: s,
+                        };
+                    } else {
+                        state.ann.strokes.clear();
+                        state.drag_mode = DragMode::Selecting;
+                        state.sel_start = (x, y);
+                        state.sel_rect = RECT {
+                            left: x,
+                            top: y,
+                            right: x,
+                            bottom: y,
+                        };
+                    }
+                } else {
+                    state.drag_mode = DragMode::Selecting;
+                    state.sel_start = (x, y);
+                    // 保留当前悬停吸附高亮直到拖出 >4px，防止点击微抖把窗口框变成 1px 小点
+                    if state.hover_snap_rect.is_none() {
+                        state.has_sel = true;
+                        state.sel_rect = RECT {
+                            left: x,
+                            top: y,
+                            right: x,
+                            bottom: y,
+                        };
+                    }
+                }
+                { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let old_cur = state.cursor_px;
+                let old_sel = state.sel_rect;
+                state.cursor_px = (x, y);
+                if state.has_sel && state.ann.active_tool == ToolKind::Eraser && (wparam.0 & 1) != 0 {
+                    let s = state.normalized_sel();
+                    if x >= s.left && x <= s.right && y >= s.top && y <= s.bottom && state.ann.erase_at(x, y) {
+                        state.partial = false;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                let x_dip = state.px_to_dip(x);
+                let y_dip = state.px_to_dip(y);
+
+                match state.drag_mode {
+                    DragMode::Selecting => {
+                        let dx = (x - state.sel_start.0).abs();
+                        let dy = (y - state.sel_start.1).abs();
+                        if dx >= 4 || dy >= 4 {
+                            state.has_sel = true;
+                            state.hover_snap_rect = None;
+                            state.sel_rect = RECT {
+                                left: state.sel_start.0,
+                                top: state.sel_start.1,
+                                right: x,
+                                bottom: y,
+                            };
+                        }
+                    }
+                    DragMode::MovingSel { ox, oy, orig } => {
+                        let w = orig.right - orig.left;
+                        let h = orig.bottom - orig.top;
+                        let nl = (orig.left + (x - ox)).clamp(0, (state.vw - w).max(0));
+                        let nt = (orig.top + (y - oy)).clamp(0, (state.vh - h).max(0));
+                        state.sel_rect = RECT {
+                            left: nl,
+                            top: nt,
+                            right: nl + w,
+                            bottom: nt + h,
+                        };
+                    }
+                    DragMode::ResizingSel { handle, orig } => {
+                        let mut r = orig;
+                        match handle {
+                            ResizeHandle::NW => {
+                                r.left = x;
+                                r.top = y;
+                            }
+                            ResizeHandle::N => r.top = y,
+                            ResizeHandle::NE => {
+                                r.right = x;
+                                r.top = y;
+                            }
+                            ResizeHandle::E => r.right = x,
+                            ResizeHandle::SE => {
+                                r.right = x;
+                                r.bottom = y;
+                            }
+                            ResizeHandle::S => r.bottom = y,
+                            ResizeHandle::SW => {
+                                r.left = x;
+                                r.bottom = y;
+                            }
+                            ResizeHandle::W => r.left = x,
+                        }
+                        state.sel_rect = r;
+                    }
+                    DragMode::DrawingStroke => {
+                        if let Some(last) = state.ann.strokes.last_mut() {
+                            if last.kind == ToolKind::Brush {
+                                last.points.push((x, y));
+                            } else if last.points.len() >= 2 {
+                                *last.points.last_mut().unwrap() = (x, y);
+                            } else {
+                                last.points.push((x, y));
+                            }
+                        }
+                    }
+                    DragMode::None => {
+                        if !state.has_sel {
+                            if let Some(found) = state.snap_rects.iter().find(|r| {
+                                x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+                            }) {
+                                state.hover_snap_rect = Some(*found);
+                                state.sel_rect = *found;
+                            } else {
+                                state.hover_snap_rect = None;
+                                state.sel_rect = RECT::default();
+                            }
+                        } else {
+                            let next_hover = state
+                                .tb_hits
+                                .iter()
+                                .find(|h| pt_in_rect(x_dip, y_dip, h.rect))
+                                .map(|h| h.btn);
+                            if next_hover == state.hover_btn {
+                                return LRESULT(0);
+                            }
+                            state.hover_btn = next_hover;
+                        }
+                    }
+                }
+                let sel_same = old_sel.left == state.sel_rect.left
+                    && old_sel.top == state.sel_rect.top
+                    && old_sel.right == state.sel_rect.right
+                    && old_sel.bottom == state.sel_rect.bottom;
+                if matches!(state.drag_mode, DragMode::None)
+                    && !state.has_sel
+                    && sel_same
+                    && state.have_frame
+                {
+                    // 仅十字准星 + 放大镜随鼠标移动：局部重绘，并限制到约 60fps
+                    let _ = old_cur;
+                    state.partial = true;
+                    if state.last_paint.elapsed().as_millis() >= 16 {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    } else if !state.timer_pending {
+                        state.timer_pending = true;
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 77, 16, None);
+                    }
+                } else {
+                    state.dirty.clear();
+                    state.partial = false;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == 77 => {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 77);
+                state.timer_pending = false;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if matches!(state.drag_mode, DragMode::Selecting) {
+                    let dx = (x - state.sel_start.0).abs();
+                    let dy = (y - state.sel_start.1).abs();
+                    if dx < 4 && dy < 4 {
+                        if let Some(found) = state.hover_snap_rect.or_else(|| {
+                            state
+                                .snap_rects
+                                .iter()
+                                .find(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                                .copied()
+                        }) {
+                            state.sel_rect = found;
+                            state.has_sel = true;
+                        }
+                    } else {
+                        state.sel_rect = state.normalized_sel();
+                        state.has_sel = true;
+                    }
+                    state.hover_snap_rect = None;
+
+                    // RecordPick 模式下框选完成直接进入录屏（带高亮外边界框 + 悬浮录屏工具条）
+                    if state.purpose == CapturePurpose::RecordPick && state.has_sel {
+                        let r = state.normalized_sel();
+                        if r.right - r.left >= 16 && r.bottom - r.top >= 16 {
+                            state.drag_mode = DragMode::None;
+                            state.finish_with(CaptureOutcome::StartRecordRegion {
+                                x: state.vx + r.left,
+                                y: state.vy + r.top,
+                                w: r.right - r.left,
+                                h: r.bottom - r.top,
+                            });
+                            return LRESULT(0);
+                        }
+                    }
+                } else if matches!(state.drag_mode, DragMode::ResizingSel { .. }) {
+                    state.sel_rect = state.normalized_sel();
+                }
+                state.drag_mode = DragMode::None;
+                { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                state.paint();
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                let host = state.host_hwnd;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+                let _ = PostMessageW(Some(host), WM_APP_CAPTURE_CLOSED, WPARAM(0), LPARAM(0));
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// ============================================================================
+// Direct2D 纯矢量图标工具栏 + 实时像素网格放大镜 + 真实马赛克/文字标注预览
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_toolbar(
+    c: &D2dCanvas,
+    pal: &Palette,
+    w_dip: f32,
+    h_dip: f32,
+    sel_l: f32,
+    sel_t: f32,
+    sel_r: f32,
+    sel_b: f32,
+    ann: &AnnotationStack,
+    hover: Option<TbBtn>,
+    tb_cfg: &ToolbarConfig,
+) -> (D2D_RECT_F, Vec<TbHit>) {
+    let is_visible = |id: &str| !tb_cfg.hidden_ids.iter().any(|h| h == id);
+    let btn_sz = match tb_cfg.size.as_str() {
+        "sm" => 28.0f32,
+        "lg" => 38.0f32,
+        _ => 32.0f32,
+    };
+    let gap = 3.0f32;
+    let tb_h = btn_sz + 10.0;
+
+    // 动态计算实际可见工具栏精确宽度（与下方 cx 步进完全一致）
+    let draw_ids = [
+        ("rect", TbBtn::Rect, ann.active_tool == ToolKind::Rect),
+        ("ellipse", TbBtn::Ellipse, ann.active_tool == ToolKind::Ellipse),
+        ("arrow", TbBtn::Arrow, ann.active_tool == ToolKind::Arrow),
+        ("pen", TbBtn::Brush, ann.active_tool == ToolKind::Brush),
+        ("mosaic", TbBtn::Mosaic, ann.active_tool == ToolKind::Mosaic),
+        ("text", TbBtn::Text, ann.active_tool == ToolKind::Text),
+        ("number", TbBtn::Number, ann.active_tool == ToolKind::Number),
+        ("eraser", TbBtn::Eraser, ann.active_tool == ToolKind::Eraser),
+    ];
+    let action_ids = [
+        ("pin", TbBtn::Pin),
+        ("scroll", TbBtn::Scroll),
+        ("ocr", TbBtn::Ocr),
+        ("save", TbBtn::Save),
+    ];
+    let vis_draw = draw_ids.iter().filter(|(id, _, _)| is_visible(id)).count();
+    let vis_undo = is_visible("undo");
+    let vis_act = action_ids.iter().filter(|(id, _)| is_visible(id)).count();
+
+    let mut calc_w = 7.0f32;
+    calc_w += vis_draw as f32 * (btn_sz + gap);
+    if vis_undo {
+        calc_w += btn_sz + gap;
+    }
+    if vis_act > 0 {
+        calc_w += 8.0 + vis_act as f32 * (btn_sz + gap);
+    }
+    calc_w += 8.0 + (btn_sz + gap) + (btn_sz + 6.0) + 7.0;
+    let tb_w = calc_w.max(120.0);
+    let accent_col = if tb_cfg.style != "prism" {
+        rgb(0x07C160)
+    } else {
+        pal.accent
+    };
+
+    let raw_x = match tb_cfg.align.as_str() {
+        "left" => sel_l,
+        "center" => (sel_l + sel_r - tb_w) * 0.5,
+        _ => (sel_r - tb_w).max(sel_l),
+    };
+    let x0 = raw_x.clamp(10.0, (w_dip - tb_w - 10.0).max(10.0));
+    let place_below = sel_b + tb_h + 16.0 <= h_dip;
+    let y0 = if place_below {
+        sel_b + 10.0
+    } else if sel_t - tb_h - 16.0 >= 0.0 {
+        sel_t - tb_h - 10.0
+    } else {
+        (sel_b - tb_h - 10.0).max(10.0)
+    };
+
+    let tb_box = rect(x0, y0, x0 + tb_w, y0 + tb_h);
+    c.fill_rounded_rect(
+        rect(tb_box.left, tb_box.top + 2.0, tb_box.right, tb_box.bottom + 3.0),
+        11.0,
+        rgba(0x000000, 0.22),
+    );
+    c.fill_rounded_rect(tb_box, 10.0, pal.card_bg);
+    c.stroke_rounded_rect(tb_box, 10.0, 1.0, pal.card_border);
+
+    let mut hits = Vec::with_capacity(18);
+    let mut cx = x0 + 7.0;
+    let cy = y0 + 5.0;
+
+    let push_icon_btn = |cx: &mut f32,
+                         hits: &mut Vec<TbHit>,
+                         btn: TbBtn,
+                         active: bool,
+                         fg_override: Option<D2D1_COLOR_F>,
+                         fill_override: Option<D2D1_COLOR_F>,
+                         width: f32| {
+        let r = rect(*cx, cy, *cx + width, cy + btn_sz);
+        let is_hover = hover == Some(btn);
+        if let Some(bg) = fill_override {
+            c.fill_rounded_rect(r, 7.0, bg);
+        } else if active {
+            c.fill_rounded_rect(r, 7.0, accent_col);
+        } else if is_hover {
+            c.fill_rounded_rect(r, 7.0, pal.rail_item_hover_bg);
+        }
+        let icon_col = if active || fill_override.is_some() {
+            rgb(0xFFFFFF)
+        } else if let Some(ov) = fg_override {
+            ov
+        } else if is_hover {
+            pal.text_primary
+        } else {
+            pal.text_body
+        };
+        draw_toolbar_glyph(c, btn, r, icon_col);
+        hits.push(TbHit { rect: r, btn });
+        *cx += width + gap;
+    };
+
+    // 1) 矢量标注工具图标（可配置显隐）
+    for &(id, btn, active) in &draw_ids {
+        if is_visible(id) {
+            push_icon_btn(&mut cx, &mut hits, btn, active, None, None, btn_sz);
+        }
+    }
+
+    // 2) 撤销
+    if vis_undo {
+        let undo_col = if ann.strokes.is_empty() {
+            Some(pal.text_muted)
+        } else {
+            None
+        };
+        push_icon_btn(&mut cx, &mut hits, TbBtn::Undo, false, undo_col, None, btn_sz);
+    }
+
+    // 3) 扩展功能图标组
+    if vis_act > 0 {
+        c.draw_line(cx + 2.0, y0 + 10.0, cx + 2.0, y0 + tb_h - 10.0, 1.0, pal.divider);
+        cx += 8.0;
+        for &(id, btn) in &action_ids {
+            if is_visible(id) {
+                push_icon_btn(&mut cx, &mut hits, btn, false, None, None, btn_sz);
+            }
+        }
+    }
+
+    c.draw_line(cx + 2.0, y0 + 10.0, cx + 2.0, y0 + tb_h - 10.0, 1.0, pal.divider);
+    cx += 8.0;
+
+    // 4) 取消 ×（红）与 确认完成 ✓（微信翠绿 / SnowAir 科技蓝实色高亮按钮）
+    push_icon_btn(&mut cx, &mut hits, TbBtn::Cancel, false, Some(rgb(0xEF4444)), None, btn_sz);
+    push_icon_btn(&mut cx, &mut hits, TbBtn::Confirm, false, None, Some(accent_col), btn_sz + 6.0);
+
+    // 5) 二级属性条：文字工具展示 B/I + 4 档字号 + 6 色板；其余标注工具展示 3 档线宽 + 6 色板
+    let sub_h = 34.0f32;
+    let is_text = ann.active_tool == ToolKind::Text;
+    let show_sub = !matches!(ann.active_tool, ToolKind::Select | ToolKind::Eraser);
+    if show_sub {
+        let left_w = if is_text {
+            2.0 * 24.0 + 8.0 + FONT_SIZE_LEVELS.len() as f32 * 24.0
+        } else {
+            3.0 * 24.0
+        };
+        let sub_w = left_w + 12.0 + COLOR_SWATCHES.len() as f32 * 22.0 + 16.0;
+        let sub_x = x0.clamp(10.0, (w_dip - sub_w - 10.0).max(10.0));
+        let sub_y = if place_below && y0 + tb_h + sub_h + 12.0 <= h_dip {
+            y0 + tb_h + 6.0
+        } else {
+            (y0 - sub_h - 6.0).max(8.0)
+        };
+        let sub_box = rect(sub_x, sub_y, sub_x + sub_w, sub_y + sub_h);
+        c.fill_rounded_rect(
+            rect(sub_box.left, sub_box.top + 1.5, sub_box.right, sub_box.bottom + 2.5),
+            9.0,
+            rgba(0x000000, 0.20),
+        );
+        c.fill_rounded_rect(sub_box, 8.0, pal.card_bg);
+        c.stroke_rounded_rect(sub_box, 8.0, 1.0, pal.card_border);
+
+        let mut sx = sub_x + 8.0;
+        let smy = sub_y + sub_h * 0.5;
+        if is_text {
+            for (btn, label, active) in [
+                (TbBtn::TextBold, "B", ann.active_bold),
+                (TbBtn::TextItalic, "I", ann.active_italic),
+            ] {
+                let hr = rect(sx, sub_y + 3.0, sx + 22.0, sub_y + sub_h - 3.0);
+                if active {
+                    c.fill_rounded_rect(hr, 6.0, pal.accent_soft_bg);
+                } else if hover == Some(btn) {
+                    c.fill_rounded_rect(hr, 6.0, pal.rail_item_hover_bg);
+                }
+                c.draw_text_styled(
+                    label,
+                    13.0,
+                    btn == TbBtn::TextBold,
+                    btn == TbBtn::TextItalic,
+                    hr,
+                    if active { accent_col } else { pal.text_body },
+                    ALIGN_CENTER,
+                    VALIGN_CENTER,
+                );
+                hits.push(TbHit { rect: hr, btn });
+                sx += 24.0;
+            }
+            c.draw_line(sx + 2.0, sub_y + 8.0, sx + 2.0, sub_y + sub_h - 8.0, 1.0, pal.divider);
+            sx += 8.0;
+            for &sz in &FONT_SIZE_LEVELS {
+                let btn = TbBtn::FontSize(sz);
+                let hr = rect(sx, sub_y + 3.0, sx + 22.0, sub_y + sub_h - 3.0);
+                let sel = ann.active_font_size == sz;
+                if sel {
+                    c.fill_rounded_rect(hr, 6.0, pal.accent_soft_bg);
+                } else if hover == Some(btn) {
+                    c.fill_rounded_rect(hr, 6.0, pal.rail_item_hover_bg);
+                }
+                c.draw_text(
+                    &sz.to_string(),
+                    &c.font_small,
+                    hr,
+                    if sel { accent_col } else { pal.text_body },
+                    ALIGN_CENTER,
+                    VALIGN_CENTER,
+                );
+                hits.push(TbHit { rect: hr, btn });
+                sx += 24.0;
+            }
+        } else {
+            for &th in &THICKNESS_LEVELS {
+                let btn = TbBtn::Thickness(th);
+                let hr = rect(sx, sub_y + 3.0, sx + 22.0, sub_y + sub_h - 3.0);
+                let sel = ann.active_thickness == th;
+                let hov = hover == Some(btn);
+                if sel || hov {
+                    c.fill_rounded_rect(hr, 6.0, pal.rail_item_hover_bg);
+                }
+                let r_dot = match th {
+                    2 => 2.8,
+                    3 => 4.4,
+                    _ => 6.4,
+                };
+                let mx = sx + 11.0;
+                c.fill_rounded_rect(
+                    rect(mx - r_dot, smy - r_dot, mx + r_dot, smy + r_dot),
+                    r_dot,
+                    if sel { accent_col } else { pal.text_body },
+                );
+                hits.push(TbHit { rect: hr, btn });
+                sx += 24.0;
+            }
+        }
+
+        c.draw_line(sx + 3.0, sub_y + 8.0, sx + 3.0, sub_y + sub_h - 8.0, 1.0, pal.divider);
+        sx += 10.0;
+
+        for (idx, &hex) in COLOR_SWATCHES.iter().enumerate() {
+            let btn = TbBtn::Color(idx);
+            let hr = rect(sx, sub_y + 3.0, sx + 20.0, sub_y + sub_h - 3.0);
+            let sel = ann.active_color == hex;
+            let dot_r = if sel || hover == Some(btn) { 6.6 } else { 5.2 };
+            let mx = sx + 10.0;
+            let dot = rect(mx - dot_r, smy - dot_r, mx + dot_r, smy + dot_r);
+            c.fill_rounded_rect(dot, dot_r, rgb(hex));
+            if hex == 0xFFFFFF {
+                c.stroke_rounded_rect(dot, dot_r, 1.0, rgba(0x64748B, 0.55));
+            }
+            if sel {
+                c.stroke_rounded_rect(
+                    rect(mx - 8.2, smy - 8.2, mx + 8.2, smy + 8.2),
+                    8.2,
+                    1.5,
+                    accent_col,
+                );
+            }
+            hits.push(TbHit { rect: hr, btn });
+            sx += 22.0;
+        }
+    }
+
+    // 6) 鼠标悬停中文 Tooltip
+    if let Some(hbtn) = hover {
+        if let Some(hit) = hits.iter().find(|h| h.btn == hbtn) {
+            let label = hbtn.tooltip();
+            let tip_w = (label.chars().count() as f32 * 10.2 + 20.0).clamp(56.0, 240.0);
+            let tip_h = 24.0;
+            let cx_btn = (hit.rect.left + hit.rect.right) * 0.5;
+            let tx = (cx_btn - tip_w * 0.5).clamp(8.0, (w_dip - tip_w - 8.0).max(8.0));
+            let ty = if place_below && !show_sub && y0 + tb_h + tip_h + 10.0 <= h_dip {
+                y0 + tb_h + 6.0
+            } else {
+                (y0 - tip_h - 6.0).max(6.0)
+            };
+            let tip_r = rect(tx, ty, tx + tip_w, ty + tip_h);
+            c.fill_rounded_rect(tip_r, 6.0, rgba(0x0F172A, 0.92));
+            c.draw_text(label, &c.font_small, tip_r, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
+        }
+    }
+
+    (tb_box, hits)
+}
+
+fn draw_toolbar_glyph(c: &D2dCanvas, btn: TbBtn, r: D2D_RECT_F, col: D2D1_COLOR_F) {
+    let id = match btn {
+        TbBtn::Rect => "rect",
+        TbBtn::Ellipse => "ellipse",
+        TbBtn::Arrow => "arrow",
+        TbBtn::Brush => "pen",
+        TbBtn::Mosaic => "mosaic",
+        TbBtn::Text => "text",
+        TbBtn::Number => "number",
+        TbBtn::Eraser => "eraser",
+        TbBtn::Undo => "undo",
+        TbBtn::Pin => "pin",
+        TbBtn::Scroll => "scroll",
+        TbBtn::Ocr => "ocr",
+        TbBtn::Save => "save",
+        TbBtn::Cancel => "cancel",
+        TbBtn::Confirm => "confirm",
+        TbBtn::Color(_) | TbBtn::Thickness(_) | TbBtn::TextBold | TbBtn::TextItalic | TbBtn::FontSize(_) => return,
+    };
+    draw_capture_tool_icon(c, id, r, col);
+}
+
+/// 公共 Direct2D 矢量截图工具图标绘制（同时供截图浮动工具栏与设置页「外观主题」所见即所得复用）
+pub fn draw_capture_tool_icon(c: &D2dCanvas, id: &str, r: D2D_RECT_F, col: D2D1_COLOR_F) {
+    let cx = (r.left + r.right) * 0.5;
+    let cy = (r.top + r.bottom) * 0.5;
+
+    match id {
+        "rect" => {
+            c.stroke_rounded_rect(rect(cx - 6.5, cy - 5.5, cx + 6.5, cy + 5.5), 2.0, 1.6, col);
+        }
+        "ellipse" => {
+            c.stroke_ellipse(rect(cx - 6.8, cy - 5.2, cx + 6.8, cy + 5.2), 1.6, col);
+        }
+        "arrow" => {
+            c.draw_line(cx - 5.5, cy + 5.5, cx + 5.5, cy - 5.5, 1.7, col);
+            c.draw_line(cx + 5.5, cy - 5.5, cx, cy - 5.5, 1.7, col);
+            c.draw_line(cx + 5.5, cy - 5.5, cx + 5.5, cy, 1.7, col);
+        }
+        "pen" => {
+            c.draw_line(cx - 5.5, cy + 5.5, cx + 4.5, cy - 4.5, 2.2, col);
+            c.draw_line(cx - 6.5, cy + 6.5, cx - 3.0, cy + 5.5, 1.5, col);
+            c.draw_line(cx + 2.5, cy - 6.5, cx + 6.5, cy - 2.5, 1.6, col);
+        }
+        "mosaic" => {
+            let cell = 4.2;
+            let sx = cx - cell * 1.5;
+            let sy = cy - cell * 1.5;
+            for gy in 0..3 {
+                for gx in 0..3 {
+                    if (gx + gy) % 2 == 0 {
+                        let gr = rect(
+                            sx + gx as f32 * cell + 0.4,
+                            sy + gy as f32 * cell + 0.4,
+                            sx + (gx + 1) as f32 * cell - 0.4,
+                            sy + (gy + 1) as f32 * cell - 0.4,
+                        );
+                        c.fill_rounded_rect(gr, 0.8, col);
+                    }
+                }
+            }
+            c.stroke_rounded_rect(
+                rect(sx - 0.5, sy - 0.5, sx + cell * 3.0 + 0.5, sy + cell * 3.0 + 0.5),
+                1.5,
+                1.1,
+                col,
+            );
+        }
+        "text" => {
+            c.draw_line(cx - 5.8, cy - 5.8, cx + 5.8, cy - 5.8, 1.8, col);
+            c.draw_line(cx - 5.8, cy - 5.8, cx - 5.8, cy - 3.2, 1.5, col);
+            c.draw_line(cx + 5.8, cy - 5.8, cx + 5.8, cy - 3.2, 1.5, col);
+            c.draw_line(cx, cy - 5.8, cx, cy + 6.0, 1.8, col);
+            c.draw_line(cx - 2.6, cy + 6.0, cx + 2.6, cy + 6.0, 1.5, col);
+        }
+        "eraser" => {
+            // 斜置橡皮块 + 底线
+            c.draw_line(cx - 6.0, cy + 2.0, cx - 1.0, cy - 5.0, 1.7, col);
+            c.draw_line(cx - 1.0, cy - 5.0, cx + 6.0, cy, 1.7, col);
+            c.draw_line(cx + 6.0, cy, cx + 1.0, cy + 6.0, 1.7, col);
+            c.draw_line(cx + 1.0, cy + 6.0, cx - 6.0, cy + 2.0, 1.7, col);
+            c.draw_line(cx - 3.2, cy - 0.7, cx + 3.2, cy + 3.2, 1.4, col);
+        }
+        "number" => {
+            c.stroke_rounded_rect(rect(cx - 6.5, cy - 6.5, cx + 6.5, cy + 6.5), 6.5, 1.5, col);
+            c.draw_line(cx, cy - 3.5, cx, cy + 3.5, 1.6, col);
+            c.draw_line(cx - 2.0, cy - 2.0, cx, cy - 3.5, 1.4, col);
+        }
+        "undo" => {
+            c.draw_line(cx - 6.0, cy - 1.5, cx + 2.5, cy - 1.5, 1.6, col);
+            c.draw_line(cx - 6.0, cy - 1.5, cx - 2.2, cy - 5.2, 1.6, col);
+            c.draw_line(cx - 6.0, cy - 1.5, cx - 2.2, cy + 2.2, 1.6, col);
+            c.draw_line(cx + 2.5, cy - 1.5, cx + 5.8, cy + 1.5, 1.6, col);
+            c.draw_line(cx + 5.8, cy + 1.5, cx + 5.8, cy + 4.5, 1.6, col);
+            c.draw_line(cx + 5.8, cy + 4.5, cx - 1.5, cy + 4.5, 1.6, col);
+        }
+        "pin" => {
+            c.draw_line(cx - 4.0, cy - 6.0, cx + 4.0, cy - 6.0, 1.7, col);
+            c.draw_line(cx - 2.8, cy - 6.0, cx - 2.8, cy - 0.5, 1.4, col);
+            c.draw_line(cx + 2.8, cy - 6.0, cx + 2.8, cy - 0.5, 1.4, col);
+            c.draw_line(cx - 5.5, cy - 0.5, cx + 5.5, cy - 0.5, 1.8, col);
+            c.draw_line(cx, cy - 0.5, cx, cy + 6.5, 1.6, col);
+        }
+        "scroll" => {
+            c.stroke_rounded_rect(rect(cx - 5.5, cy - 6.5, cx + 5.5, cy + 6.5), 2.0, 1.3, col);
+            c.draw_line(cx, cy - 3.8, cx, cy + 3.8, 1.4, col);
+            c.draw_line(cx, cy - 3.8, cx - 2.4, cy - 1.4, 1.4, col);
+            c.draw_line(cx, cy - 3.8, cx + 2.4, cy - 1.4, 1.4, col);
+            c.draw_line(cx, cy + 3.8, cx - 2.4, cy + 1.4, 1.4, col);
+            c.draw_line(cx, cy + 3.8, cx + 2.4, cy + 1.4, 1.4, col);
+        }
+        "ocr" => {
+            c.draw_line(cx - 6.5, cy - 3.8, cx + 0.5, cy - 3.8, 1.4, col);
+            c.draw_line(cx - 3.0, cy - 6.2, cx - 3.0, cy - 3.8, 1.4, col);
+            c.draw_line(cx - 5.5, cy - 3.8, cx - 0.8, cy + 3.2, 1.4, col);
+            c.draw_line(cx - 0.5, cy - 3.8, cx - 5.5, cy + 3.2, 1.4, col);
+            c.draw_line(cx + 1.2, cy + 6.2, cx + 4.0, cy - 0.8, 1.4, col);
+            c.draw_line(cx + 6.8, cy + 6.2, cx + 4.0, cy - 0.8, 1.4, col);
+            c.draw_line(cx + 2.2, cy + 3.8, cx + 5.8, cy + 3.8, 1.3, col);
+        }
+        "save" => {
+            c.draw_line(cx, cy - 6.0, cx, cy + 2.5, 1.6, col);
+            c.draw_line(cx, cy + 2.5, cx - 3.5, cy - 1.0, 1.6, col);
+            c.draw_line(cx, cy + 2.5, cx + 3.5, cy - 1.0, 1.6, col);
+            c.draw_line(cx - 6.0, cy + 2.5, cx - 6.0, cy + 6.0, 1.6, col);
+            c.draw_line(cx - 6.0, cy + 6.0, cx + 6.0, cy + 6.0, 1.6, col);
+            c.draw_line(cx + 6.0, cy + 6.0, cx + 6.0, cy + 2.5, 1.6, col);
+        }
+        "cancel" => {
+            c.draw_line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, 1.8, col);
+            c.draw_line(cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0, 1.8, col);
+        }
+        "confirm" => {
+            c.draw_line(cx - 5.5, cy + 0.5, cx - 1.5, cy + 4.8, 2.0, col);
+            c.draw_line(cx - 1.5, cy + 4.8, cx + 6.0, cy - 4.5, 2.0, col);
+        }
+        _ => {}
+    }
+}
+
+/// 实时绘制 Direct2D 抗锯齿标注（马赛克采用真实采样色块预览，文字带原位编辑框）
+fn draw_stroke_d2d(
+    c: &D2dCanvas,
+    s: &Stroke,
+    scale: f32,
+    screen_bgra: &[u8],
+    vw: i32,
+    vh: i32,
+    is_editing: bool,
+) {
+    if s.points.is_empty() {
+        return;
+    }
+    let col = rgb(s.color);
+    let sw = s.thickness.clamp(1, 10) as f32;
+    match s.kind {
+        ToolKind::Rect if s.points.len() >= 2 => {
+            let (x0, y0) = s.points[0];
+            let (x1, y1) = *s.points.last().unwrap();
+            c.stroke_rounded_rect(
+                rect(
+                    x0.min(x1) as f32 / scale,
+                    y0.min(y1) as f32 / scale,
+                    x0.max(x1) as f32 / scale,
+                    y0.max(y1) as f32 / scale,
+                ),
+                2.5,
+                sw,
+                col,
+            );
+        }
+        ToolKind::Ellipse if s.points.len() >= 2 => {
+            let (x0, y0) = s.points[0];
+            let (x1, y1) = *s.points.last().unwrap();
+            c.stroke_ellipse(
+                rect(
+                    x0.min(x1) as f32 / scale,
+                    y0.min(y1) as f32 / scale,
+                    x0.max(x1) as f32 / scale,
+                    y0.max(y1) as f32 / scale,
+                ),
+                sw,
+                col,
+            );
+        }
+        ToolKind::Arrow if s.points.len() >= 2 => {
+            let ax = s.points[0].0 as f32 / scale;
+            let ay = s.points[0].1 as f32 / scale;
+            let bx = s.points.last().unwrap().0 as f32 / scale;
+            let by = s.points.last().unwrap().1 as f32 / scale;
+            c.draw_line(ax, ay, bx, by, sw, col);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let ux = dx / len;
+            let uy = dy / len;
+            let head = 12.0f32;
+            let wing = 6.0f32;
+            let tri = [
+                D2D_POINT_2F { x: bx, y: by },
+                D2D_POINT_2F {
+                    x: bx - ux * head + uy * wing,
+                    y: by - uy * head - ux * wing,
+                },
+                D2D_POINT_2F {
+                    x: bx - ux * head - uy * wing,
+                    y: by - uy * head + ux * wing,
+                },
+            ];
+            c.fill_polygon(&tri, col);
+        }
+        ToolKind::Brush if s.points.len() >= 2 => {
+            for seg in s.points.windows(2) {
+                c.draw_line(
+                    seg[0].0 as f32 / scale,
+                    seg[0].1 as f32 / scale,
+                    seg[1].0 as f32 / scale,
+                    seg[1].1 as f32 / scale,
+                    sw,
+                    col,
+                );
+            }
+        }
+        ToolKind::Mosaic if s.points.len() >= 2 => {
+            let (x0, y0) = s.points[0];
+            let (x1, y1) = *s.points.last().unwrap();
+            let lx = x0.min(x1).clamp(0, vw - 1);
+            let rx = x0.max(x1).clamp(0, vw - 1);
+            let ty = y0.min(y1).clamp(0, vh - 1);
+            let by = y0.max(y1).clamp(0, vh - 1);
+            let block = match s.thickness {
+                1..=2 => 6i32,
+                3..=4 => 10i32,
+                _ => 16i32,
+            };
+            let mut y = ty;
+            while y < by {
+                let mut x = lx;
+                let ny = (y + block).min(by);
+                while x < rx {
+                    let nx = (x + block).min(rx);
+                    let (r, g, b) = magnifier::sample_rgb(
+                        screen_bgra,
+                        vw,
+                        vh,
+                        (x + nx) / 2,
+                        (y + ny) / 2,
+                    );
+                    let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    c.fill_rect(
+                        rect(
+                            x as f32 / scale,
+                            y as f32 / scale,
+                            nx as f32 / scale,
+                            ny as f32 / scale,
+                        ),
+                        rgb(hex),
+                    );
+                    x = nx;
+                }
+                y = ny;
+            }
+        }
+        ToolKind::Text => {
+            let tx = s.points[0].0 as f32 / scale;
+            let ty = s.points[0].1 as f32 / scale;
+            let fsz = (s.font_size.clamp(10, 72) as f32) / scale;
+            let display = if is_editing {
+                if s.text.is_empty() {
+                    "输入文字...".to_string()
+                } else {
+                    format!("{}|", s.text)
+                }
+            } else {
+                s.text.clone()
+            };
+            let box_w = (display.chars().count() as f32 * fsz * 0.85 + 20.0).max(88.0);
+            let box_h = (fsz * 1.45).max(24.0);
+            let tr = rect(tx - 4.0, ty - 2.0, tx + box_w, ty + box_h + 2.0);
+            if is_editing {
+                c.fill_rounded_rect(tr, 5.0, rgba(0x0F172A, 0.72));
+                c.stroke_rounded_rect(tr, 5.0, 1.2, col);
+            }
+            c.draw_text_styled(
+                &display,
+                fsz,
+                s.bold,
+                s.italic,
+                rect(tx, ty, tx + box_w, ty + box_h),
+                if is_editing && s.text.is_empty() {
+                    rgba(0xFFFFFF, 0.65)
+                } else {
+                    col
+                },
+                ALIGN_LEFT,
+                VALIGN_CENTER,
+            );
+        }
+        ToolKind::Number => {
+            let cx = s.points[0].0 as f32 / scale;
+            let cy = s.points[0].1 as f32 / scale;
+            let nr = rect(cx - 12.0, cy - 12.0, cx + 12.0, cy + 12.0);
+            c.fill_rounded_rect(nr, 12.0, col);
+            c.draw_text(
+                &s.number.to_string(),
+                &c.font_body_medium,
+                nr,
+                rgb(0xFFFFFF),
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// 专业 11×7 像素网格放大镜 + 实时 HEX/RGB 取色卡片
+#[allow(clippy::too_many_arguments)]
+fn draw_magnifier_hud(
+    c: &D2dCanvas,
+    bgra: &[u8],
+    vw: i32,
+    vh: i32,
+    cx_px: i32,
+    cy_px: i32,
+    scale: f32,
+    w_dip: f32,
+    h_dip: f32,
+) {
+    let cols = 11i32;
+    let rows = 7i32;
+    let cell = 14.0f32;
+    let hud_w = cols as f32 * cell;
+    let grid_h = rows as f32 * cell;
+    let info_h = 52.0f32;
+    let hud_h = grid_h + info_h;
+
+    let cur_x = cx_px as f32 / scale;
+    let cur_y = cy_px as f32 / scale;
+    let x0 = if cur_x + 20.0 + hud_w <= w_dip - 8.0 {
+        cur_x + 20.0
+    } else {
+        (cur_x - hud_w - 20.0).max(8.0)
+    };
+    let y0 = if cur_y + 20.0 + hud_h <= h_dip - 8.0 {
+        cur_y + 20.0
+    } else {
+        (cur_y - hud_h - 20.0).max(8.0)
+    };
+
+    let card = rect(x0, y0, x0 + hud_w, y0 + hud_h);
+    c.fill_rounded_rect(card, 8.0, rgba(0x0F172A, 0.94));
+
+    let half_c = cols / 2;
+    let half_r = rows / 2;
+    for ry in 0..rows {
+        for rx in 0..cols {
+            let (r, g, b) = magnifier::sample_rgb(
+                bgra,
+                vw,
+                vh,
+                cx_px + rx - half_c,
+                cy_px + ry - half_r,
+            );
+            let pr = rect(
+                x0 + rx as f32 * cell,
+                y0 + ry as f32 * cell,
+                x0 + (rx + 1) as f32 * cell,
+                y0 + (ry + 1) as f32 * cell,
+            );
+            let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            c.fill_rect(pr, rgb(hex));
+        }
+    }
+
+    let grid_line = rgba(0xFFFFFF, 0.12);
+    for i in 1..cols {
+        let gx = x0 + i as f32 * cell;
+        c.draw_line(gx, y0, gx, y0 + grid_h, 0.6, grid_line);
+    }
+    for j in 1..rows {
+        let gy = y0 + j as f32 * cell;
+        c.draw_line(x0, gy, x0 + hud_w, gy, 0.6, grid_line);
+    }
+    let center_box = rect(
+        x0 + half_c as f32 * cell,
+        y0 + half_r as f32 * cell,
+        x0 + (half_c + 1) as f32 * cell,
+        y0 + (half_r + 1) as f32 * cell,
+    );
+    c.stroke_rounded_rect(center_box, 0.0, 1.8, rgb(0x38BDF8));
+
+    let (r, g, b) = magnifier::sample_rgb(bgra, vw, vh, cx_px, cy_px);
+    let hex = magnifier::format_hex(r, g, b);
+    let color_u32 = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+    let iy = y0 + grid_h;
+
+    c.draw_text(
+        &format!("{cx_px}, {cy_px}"),
+        &c.font_mono,
+        rect(x0 + 8.0, iy + 4.0, x0 + hud_w - 8.0, iy + 22.0),
+        rgb(0x94A3B8),
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+    c.draw_text(
+        "按 C 取色",
+        &c.font_small,
+        rect(x0 + 8.0, iy + 4.0, x0 + hud_w - 8.0, iy + 22.0),
+        rgb(0x38BDF8),
+        ALIGN_RIGHT,
+        VALIGN_CENTER,
+    );
+
+    let sw = rect(x0 + 8.0, iy + 28.0, x0 + 21.0, iy + 41.0);
+    c.fill_rounded_rect(sw, 3.0, rgb(color_u32));
+    c.stroke_rounded_rect(sw, 3.0, 1.0, rgba(0xFFFFFF, 0.4));
+    c.draw_text(
+        &hex,
+        &c.font_mono,
+        rect(x0 + 27.0, iy + 24.0, x0 + hud_w - 8.0, iy + 45.0),
+        rgb(0xFFFFFF),
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+
+    c.stroke_rounded_rect(card, 8.0, 1.0, rgba(0x38BDF8, 0.55));
+}
+
+#[inline]
+fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[inline]
+fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
