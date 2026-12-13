@@ -91,7 +91,7 @@ impl ClipPopupState {
 
         // 顶部提示行
         let header_title = if self.activate_mode {
-            format!("最近 {} 条 · ↑↓ 选择 · Enter 粘贴 · 1-{} 直达", self.capacity, self.rows.len().max(1))
+            format!("最近 {} 条 · ↑↓/1-{} 粘贴 · P 贴屏 · Esc 取消", self.capacity, self.rows.len().max(1))
         } else {
             format!("最近 {} 条剪切板 · 按住 Ctrl 连按 V 换条", self.capacity)
         };

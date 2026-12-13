@@ -211,8 +211,9 @@ impl HostState {
             cfg.features.ctrl_v_cycle_enabled && cfg.hotkeys.clipboard.contains("连按");
         let use_triple_space =
             cfg.input_translate.enabled && cfg.input_translate.triple_space_trigger;
+        let use_dbl_ctrl = cfg.quick_search.enabled && cfg.hotkeys.search.contains("双击");
         if let Some(hook) = &self.ctrl_v_hook {
-            hook.set_enabled(use_ctrl_v_cycle, use_triple_space);
+            hook.set_enabled(use_ctrl_v_cycle, use_triple_space, use_dbl_ctrl);
         }
 
         // 同步硬件防蓝光与日落渐暖 LUT
@@ -670,7 +671,10 @@ fn main() {
             cfg_snap.features.ctrl_v_cycle_enabled && cfg_snap.hotkeys.clipboard.contains("连按");
         let use_triple =
             cfg_snap.input_translate.enabled && cfg_snap.input_translate.triple_space_trigger;
-        (*state_ptr).ctrl_v_hook = Some(CtrlVCycleHook::install(hwnd, use_cycle, use_triple));
+        let use_dbl_ctrl =
+            cfg_snap.quick_search.enabled && cfg_snap.hotkeys.search.contains("双击");
+        (*state_ptr).ctrl_v_hook =
+            Some(CtrlVCycleHook::install(hwnd, use_cycle, use_triple, use_dbl_ctrl));
 
         // 绑定热键、同步防蓝光并启动 1 秒极轻护眼心跳
         (*state_ptr).apply_config_update();

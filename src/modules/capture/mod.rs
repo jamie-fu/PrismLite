@@ -634,7 +634,7 @@ impl CaptureState {
                 c.fill_rect(rect(0.0, 0.0, w_dip, h_dip), mask_col);
             }
 
-            // 未确认选区时绘制全屏 1px 十字对齐准星（微信同款）
+            // 未确认选区时绘制全屏 1px 十字对齐准星 + 顶部轻量操作引导条（框选后自动消失）
             if !self.has_sel && !matches!(self.drag_mode, DragMode::Selecting) {
                 let gx = self.cursor_px.0 as f32 / scale;
                 let gy = self.cursor_px.1 as f32 / scale;
@@ -645,6 +645,18 @@ impl CaptureState {
                 };
                 c.draw_line(0.0, gy, w_dip, gy, 1.0, guide_col);
                 c.draw_line(gx, 0.0, gx, h_dip, 1.0, guide_col);
+
+                let hint_txt = if self.purpose == CapturePurpose::RecordPick {
+                    "拖动框选录屏区域 · 直接按 Enter 全屏录制 · 右键 / Esc 取消"
+                } else {
+                    "拖动框选截图 · 单击截当前窗口 · 方向键微调 · C 取色 · 右键 / Esc 取消"
+                };
+                let hw = if self.purpose == CapturePurpose::RecordPick { 410.0 } else { 490.0 };
+                let hx = ((w_dip - hw) * 0.5).max(12.0);
+                let hr = rect(hx, 14.0, hx + hw, 42.0);
+                c.fill_rounded_rect(hr, 14.0, rgba(0x0F172A, 0.84));
+                c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
+                c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
             }
 
             // 5. 选区确认后绘制纯矢量图标浮动工具栏（完全遵循外观页的显隐/尺寸/对齐配置）

@@ -2933,9 +2933,18 @@ fn draw_tab_history(
     zones.push(HitZone { rect: clr_r, action: HitAction::ClearAllHistory });
 
     c.draw_text(
-        &format!("历史条目: {total_count}"),
+        "点击条目可预览（右键另存 / OCR）· ←→ 切分类",
+        &c.font_small,
+        rect(x + 206.0, foot_y, x + w - 90.0, foot_y + 30.0),
+        pal.text_muted,
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+
+    c.draw_text(
+        &format!("共 {total_count} 条"),
         &c.font_mono,
-        rect(x + w - 130.0, foot_y, x + w, foot_y + 30.0),
+        rect(x + w - 85.0, foot_y, x + w, foot_y + 30.0),
         pal.text_muted,
         ALIGN_RIGHT,
         VALIGN_CENTER,
@@ -2993,7 +3002,7 @@ fn draw_tab_eyecare(
         VALIGN_CENTER,
     );
     c.draw_text(
-        "拖动滑块可实时感受硬件 Gamma LUT 色温变化，0 额外常驻内存",
+        "拖动滑块实时调节硬件色温，修图软件/全屏游戏自动恢复原色",
         &c.font_small,
         rect(x + 54.0, y + 32.0, x + w - 70.0, y + 48.0),
         pal.text_muted,
@@ -3062,8 +3071,8 @@ fn draw_tab_eyecare(
     let sw_sun = rect(x + w - 54.0, r1_y + 22.0, x + w - 16.0, r1_y + 44.0);
     c.draw_switch(sw_sun, cfg.eye_care.sunset_cue_enabled, pal.amber, pal);
     zones.push(HitZone { rect: sw_sun, action: HitAction::ToggleSunsetCue });
-    let lead_r = rect(sw_sun.left - 84.0, r1_y + 19.0, sw_sun.left - 10.0, r1_y + 47.0);
-    draw_outline_btn(c, pal, lead_r, &format!("提前 {} 分", cfg.eye_care.sunset_lead_min), hover == Some(HitAction::CycleSunsetLeadMin), true);
+    let lead_r = rect(sw_sun.left - 96.0, r1_y + 19.0, sw_sun.left - 10.0, r1_y + 47.0);
+    draw_outline_btn(c, pal, lead_r, &format!("提前 {} 分 ▾", cfg.eye_care.sunset_lead_min), hover == Some(HitAction::CycleSunsetLeadMin), true);
     zones.push(HitZone { rect: lead_r, action: HitAction::CycleSunsetLeadMin });
 
     // 行 2：启用 20-20-20 远眺提醒 (54 DIP)
@@ -3077,28 +3086,36 @@ fn draw_tab_eyecare(
     // 行 3：用眼 / 休息 / 离开自动重置 (54 DIP)
     let r3_y = r2_y + 54.0;
     c.draw_line(x + 16.0, r3_y, x + w - 16.0, r3_y, 1.0, pal.divider);
-    c.draw_text("用眼 / 休息 / 离开自动重置", &c.font_body, rect(x + 16.0, r3_y, x + 280.0, r3_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("休息节奏（点击可切换）", &c.font_body, rect(x + 16.0, r3_y, x + 230.0, r3_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
 
-    let b3 = rect(x + w - 88.0, r3_y + 13.0, x + w - 16.0, r3_y + 41.0);
-    draw_outline_btn(c, pal, b3, &format!("空闲{}分", cfg.eye_care.idle_reset_min), hover == Some(HitAction::CycleIdleReset), true);
+    let b3 = rect(x + w - 112.0, r3_y + 13.0, x + w - 16.0, r3_y + 41.0);
+    draw_outline_btn(c, pal, b3, &format!("空闲{}分 ▾", cfg.eye_care.idle_reset_min), hover == Some(HitAction::CycleIdleReset), true);
     zones.push(HitZone { rect: b3, action: HitAction::CycleIdleReset });
 
-    let b2 = rect(b3.left - 66.0, r3_y + 13.0, b3.left - 8.0, r3_y + 41.0);
-    draw_outline_btn(c, pal, b2, &format!("{}秒", cfg.eye_care.rest_duration_sec), hover == Some(HitAction::CycleRestDuration), true);
+    let b2 = rect(b3.left - 84.0, r3_y + 13.0, b3.left - 8.0, r3_y + 41.0);
+    draw_outline_btn(c, pal, b2, &format!("休{}秒 ▾", cfg.eye_care.rest_duration_sec), hover == Some(HitAction::CycleRestDuration), true);
     zones.push(HitZone { rect: b2, action: HitAction::CycleRestDuration });
 
-    let b1 = rect(b2.left - 66.0, r3_y + 13.0, b2.left - 8.0, r3_y + 41.0);
-    draw_outline_btn(c, pal, b1, &format!("{}分", cfg.eye_care.work_interval_min), hover == Some(HitAction::CycleWorkInterval), true);
+    let b1 = rect(b2.left - 86.0, r3_y + 13.0, b2.left - 8.0, r3_y + 41.0);
+    draw_outline_btn(c, pal, b1, &format!("每{}分 ▾", cfg.eye_care.work_interval_min), hover == Some(HitAction::CycleWorkInterval), true);
     zones.push(HitZone { rect: b1, action: HitAction::CycleWorkInterval });
 
     // 行 4：预告卡位置与全屏免打扰 (54 DIP)
     let r4_y = r3_y + 54.0;
     c.draw_line(x + 16.0, r4_y, x + w - 16.0, r4_y, 1.0, pal.divider);
-    c.draw_text("预告卡位置与全屏免打扰", &c.font_body, rect(x + 16.0, r4_y, x + 280.0, r4_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("预告卡位置", &c.font_body, rect(x + 16.0, r4_y, x + 180.0, r4_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     let sw_dnd = rect(x + w - 54.0, r4_y + 16.0, x + w - 16.0, r4_y + 38.0);
     c.draw_switch(sw_dnd, cfg.eye_care.fullscreen_dnd, pal.sage, pal);
     zones.push(HitZone { rect: sw_dnd, action: HitAction::ToggleFullscreenDnd });
-    let pos_r = rect(sw_dnd.left - 82.0, r4_y + 13.0, sw_dnd.left - 10.0, r4_y + 41.0);
+    c.draw_text(
+        "全屏/游戏免打扰",
+        &c.font_small,
+        rect(sw_dnd.left - 112.0, r4_y, sw_dnd.left - 8.0, r4_y + 54.0),
+        pal.text_secondary,
+        ALIGN_RIGHT,
+        VALIGN_CENTER,
+    );
+    let pos_r = rect(sw_dnd.left - 198.0, r4_y + 13.0, sw_dnd.left - 120.0, r4_y + 41.0);
     let pos_lbl = if cfg.eye_care.corner_position == "top-right" { "右上角 ▾" } else { "右下角 ▾" };
     draw_outline_btn(c, pal, pos_r, pos_lbl, hover == Some(HitAction::CycleCornerPos), false);
     zones.push(HitZone { rect: pos_r, action: HitAction::CycleCornerPos });
@@ -3170,34 +3187,40 @@ fn draw_tab_features(
     c.draw_switch(sw3, cfg.features.double_click_copy, pal.sage, pal);
     zones.push(HitZone { rect: sw3, action: HitAction::ToggleDoubleClickCopy });
 
-    // 行 4：录屏电脑声音 & 点击波纹 (58 DIP)
+    // 行 4：录屏辅助（每个开关紧贴清晰短标签，绝不盲猜）
     let r4 = r3 + 58.0;
     c.draw_line(x + 16.0, r4, x + w - 16.0, r4, 1.0, pal.divider);
-    c.draw_text("录屏时录制电脑声音 & 显示鼠标点击波纹", &c.font_body, rect(x + 16.0, r4, x + 400.0, r4 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("录屏辅助", &c.font_body, rect(x + 16.0, r4, x + 160.0, r4 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     let sw4b = rect(x + w - 54.0, r4 + 18.0, x + w - 16.0, r4 + 40.0);
-    let sw4a = rect(sw4b.left - 50.0, r4 + 18.0, sw4b.left - 12.0, r4 + 40.0);
+    c.draw_text("点击波纹", &c.font_small, rect(sw4b.left - 66.0, r4, sw4b.left - 8.0, r4 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    let sw4a = rect(sw4b.left - 118.0, r4 + 18.0, sw4b.left - 80.0, r4 + 40.0);
+    c.draw_text("录制电脑声音", &c.font_small, rect(sw4a.left - 96.0, r4, sw4a.left - 8.0, r4 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     c.draw_switch(sw4a, cfg.features.record_system_audio, pal.sage, pal);
     c.draw_switch(sw4b, cfg.features.record_ripple, pal.sage, pal);
     zones.push(HitZone { rect: sw4a, action: HitAction::ToggleRecordSystemAudio });
     zones.push(HitZone { rect: sw4b, action: HitAction::ToggleRecordRipple });
 
-    // 行 5：粘贴连按换条 & 连按 3 次空格翻译 (58 DIP)
+    // 行 5：快捷手势（明确区分两个开关）
     let r5 = r4 + 58.0;
     c.draw_line(x + 16.0, r5, x + w - 16.0, r5, 1.0, pal.divider);
-    c.draw_text("粘贴连按换条 (Ctrl+V) & 连按 3 次空格翻译", &c.font_body, rect(x + 16.0, r5, x + 400.0, r5 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("快捷手势", &c.font_body, rect(x + 16.0, r5, x + 150.0, r5 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     let sw5b = rect(x + w - 54.0, r5 + 18.0, x + w - 16.0, r5 + 40.0);
-    let sw5a = rect(sw5b.left - 50.0, r5 + 18.0, sw5b.left - 12.0, r5 + 40.0);
+    c.draw_text("连按3次空格翻译", &c.font_small, rect(sw5b.left - 112.0, r5, sw5b.left - 8.0, r5 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    let sw5a = rect(sw5b.left - 164.0, r5 + 18.0, sw5b.left - 126.0, r5 + 40.0);
+    c.draw_text("Ctrl+V 连按换条", &c.font_small, rect(sw5a.left - 118.0, r5, sw5a.left - 8.0, r5 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     c.draw_switch(sw5a, cfg.features.ctrl_v_cycle_enabled, pal.sage, pal);
     c.draw_switch(sw5b, cfg.input_translate.triple_space_trigger, pal.sage, pal);
     zones.push(HitZone { rect: sw5a, action: HitAction::ToggleCtrlVCycle });
     zones.push(HitZone { rect: sw5b, action: HitAction::ToggleTripleSpaceTranslate });
 
-    // 行 6：开机静默自启 & 单目录便携模式 (62 DIP)
+    // 行 6：启动与便携（明确区分两个开关）
     let r6 = r5 + 58.0;
     c.draw_line(x + 16.0, r6, x + w - 16.0, r6, 1.0, pal.divider);
-    c.draw_text("开机静默自启 & 单目录便携模式 (config.json)", &c.font_body, rect(x + 16.0, r6, x + 410.0, r6 + 62.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("启动与存储", &c.font_body, rect(x + 16.0, r6, x + 150.0, r6 + 62.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     let sw6b = rect(x + w - 54.0, r6 + 20.0, x + w - 16.0, r6 + 42.0);
-    let sw6a = rect(sw6b.left - 50.0, r6 + 20.0, sw6b.left - 12.0, r6 + 42.0);
+    c.draw_text("单目录便携", &c.font_small, rect(sw6b.left - 80.0, r6, sw6b.left - 8.0, r6 + 62.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    let sw6a = rect(sw6b.left - 132.0, r6 + 20.0, sw6b.left - 94.0, r6 + 42.0);
+    c.draw_text("开机静默自启", &c.font_small, rect(sw6a.left - 96.0, r6, sw6a.left - 8.0, r6 + 62.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     c.draw_switch(sw6a, cfg.launch_at_startup, pal.sage, pal);
     c.draw_switch(sw6b, cfg.portable_mode, pal.sage, pal);
     zones.push(HitZone { rect: sw6a, action: HitAction::ToggleLaunchAtStartup });
