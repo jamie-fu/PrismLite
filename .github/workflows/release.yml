@@ -1,0 +1,39 @@
+name: Release PrismLite
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Release
+        run: cargo build --release
+
+      - name: Package Portable Artifacts
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "main") { $tag = "v0.1.0" }
+          Copy-Item target\release\snowair-lite.exe PrismLite.exe -Force
+          Compress-Archive -Path PrismLite.exe -DestinationPath "PrismLite-$tag-win64-portable.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            PrismLite.exe
+            PrismLite-*-win64-portable.zip
+          generate_release_notes: true
