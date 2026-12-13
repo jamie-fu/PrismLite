@@ -94,9 +94,14 @@ impl GammaBlueLight {
     }
 
     /// 按当前配置、本地时间与日落渐暖偏移量（sunset_offset_k）实时同步显卡 Gamma LUT
-    pub fn sync_from_config(&mut self, cfg: &EyeCareConfig, sunset_offset_k: u32) {
-        let base_k = effective_base_kelvin(cfg);
-        let target_k = base_k.saturating_sub(sunset_offset_k).max(2500);
+    /// 当 `bypass` 为 true（如前台为专业修图软件或全屏游戏）时自动平滑恢复 6500K 原色
+    pub fn sync_from_config(&mut self, cfg: &EyeCareConfig, sunset_offset_k: u32, bypass: bool) {
+        let target_k = if bypass {
+            6500
+        } else {
+            let base_k = effective_base_kelvin(cfg);
+            base_k.saturating_sub(sunset_offset_k).max(2500)
+        };
         if target_k == self.applied_kelvin {
             return;
         }

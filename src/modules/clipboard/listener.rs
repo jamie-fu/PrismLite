@@ -13,12 +13,13 @@ use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RemoveClipboardFormatListener, SetClipboardData,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
+use windows::core::w;
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
@@ -73,6 +74,11 @@ pub fn handle_clipboard_update(ring: &mut ClipboardRing5) -> Option<PushOutcome>
     }
 
     let outcome = unsafe {
+        // 隐私保护：自动跳过密码管理器（1Password / Bitwarden / KeePass 等）标记的敏感剪贴板内容
+        if should_ignore_private_clipboard() {
+            let _ = CloseClipboard();
+            return None;
+        }
         let res = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
             read_hdrop().map(|files| ring.push_files(files))
         } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
@@ -80,7 +86,13 @@ pub fn handle_clipboard_update(ring: &mut ClipboardRing5) -> Option<PushOutcome>
                 wic::cf_dib_to_bgra(&raw).map(|(w, h, bgra)| ring.push_image_bgra(w, h, &bgra))
             })
         } else if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-            read_unicode_text().map(|txt| ring.push_text(&txt))
+            read_unicode_text().and_then(|txt| {
+                if looks_like_secret(&txt) {
+                    None
+                } else {
+                    Some(ring.push_text(&txt))
+                }
+            })
         } else {
             None
         };
@@ -89,6 +101,92 @@ pub fn handle_clipboard_update(ring: &mut ClipboardRing5) -> Option<PushOutcome>
     };
 
     outcome
+}
+
+/// 检测 Windows 标准隐私剪贴板格式（1Password / Bitwarden / KeePass / 系统密码框）
+unsafe fn should_ignore_private_clipboard() -> bool {
+    unsafe {
+        let fmt_exclude =
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        if fmt_exclude != 0 && IsClipboardFormatAvailable(fmt_exclude).is_ok() {
+            return true;
+        }
+        let fmt_keepass = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
+        if fmt_keepass != 0 && IsClipboardFormatAvailable(fmt_keepass).is_ok() {
+            return true;
+        }
+        let fmt_history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if fmt_history != 0 && IsClipboardFormatAvailable(fmt_history).is_ok() {
+            if let Ok(handle) = GetClipboardData(fmt_history) {
+                let hmem = HGLOBAL(handle.0);
+                let ptr = GlobalLock(hmem) as *const u32;
+                let blocked = if !ptr.is_null() && GlobalSize(hmem) >= 4 {
+                    *ptr == 0
+                } else {
+                    false
+                };
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(hmem);
+                }
+                if blocked {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// 轻量高置信度密钥特征检测：自动跳过常见 API Key / 私钥，避免落盘或残留于历史队列
+fn looks_like_secret(text: &str) -> bool {
+    let t = text.trim();
+    if t.len() < 16 {
+        return false;
+    }
+    if t.contains("-----BEGIN ") && t.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    // 单行无空白的高熵凭证前缀（OpenAI / Anthropic / GitHub / AWS / Google / Slack 等）
+    if !t.contains(char::is_whitespace) && t.len() <= 256 {
+        const PREFIXES: &[&str] = &[
+            "sk-",
+            "sk_live_",
+            "sk_test_",
+            "rk_live_",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "github_pat_",
+            "glpat-",
+            "AKIA",
+            "ASIA",
+            "AIza",
+            "xoxb-",
+            "xoxp-",
+            "Bearer ",
+        ];
+        if PREFIXES.iter().any(|p| t.starts_with(p)) && t.len() >= 20 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_secret;
+
+    #[test]
+    fn secret_filter_blocks_keys_and_allows_normal_text() {
+        assert!(looks_like_secret("sk-proj-1234567890abcdefghijklmnop"));
+        assert!(looks_like_secret("ghp_1234567890abcdefghijklmnopqrstuv"));
+        assert!(looks_like_secret("AKIAIOSFODNN7EXAMPLE1234"));
+        assert!(looks_like_secret("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"));
+        assert!(!looks_like_secret("PrismLite_Normal_Test_OK"));
+        assert!(!looks_like_secret("sk-short"));
+        assert!(!looks_like_secret("hello world this is normal text"));
+    }
 }
 
 /// 将指定 ClipEntry 写回系统剪贴板（自动打上防回环标记）

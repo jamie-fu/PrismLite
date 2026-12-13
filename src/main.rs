@@ -161,15 +161,17 @@ impl HostState {
     }
 
     fn sync_eyecare_shared_cells(&mut self) {
-        let cfg = self.config.borrow().clone();
+        let cfg = self.config.borrow();
         let offset = self.eye_scheduler.sunset_warm_offset_k(&cfg.eye_care);
+        let bypass = !self.eye_scheduler.is_sunset_demo()
+            && crate::modules::eyecare::scheduler::should_bypass_blue_light(&cfg.eye_care);
         self.eye_remaining_shared
             .set(self.eye_scheduler.remaining_sec());
         self.eye_paused_shared.set(self.eye_scheduler.is_paused());
         self.sunset_offset_shared.set(offset);
         self.sunset_demo_shared
             .set(self.eye_scheduler.is_sunset_demo());
-        self.gamma.sync_from_config(&cfg.eye_care, offset);
+        self.gamma.sync_from_config(&cfg.eye_care, offset, bypass);
     }
 
     fn rebuild_search_index_async(&mut self) {

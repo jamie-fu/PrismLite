@@ -4,12 +4,18 @@
 
 use crate::config::EyeCareConfig;
 use std::mem::size_of;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     SHQueryUserNotificationState,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::core::PWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedulerTick {
@@ -144,6 +150,69 @@ fn system_idle_seconds() -> u32 {
         } else {
             0
         }
+    }
+}
+
+/// 专业修图 / 剪辑 / 设计软件或全屏游戏时自动临时恢复 6500K 原色，切出后自动恢复暖光
+pub fn should_bypass_blue_light(cfg: &EyeCareConfig) -> bool {
+    if cfg.fullscreen_dnd && is_fullscreen_busy() {
+        return true;
+    }
+    is_color_critical_foreground()
+}
+
+fn is_color_critical_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        const COLOR_APPS: &[&str] = &[
+            "photoshop.exe",
+            "lightroom.exe",
+            "lightroomcc.exe",
+            "illustrator.exe",
+            "adobe premiere pro.exe",
+            "afterfx.exe",
+            "resolve.exe",
+            "jianyingpro.exe",
+            "capcut.exe",
+            "figma.exe",
+            "blender.exe",
+            "krita.exe",
+            "gimp-2.10.exe",
+            "gimp-3.exe",
+            "affinityphoto2.exe",
+            "affinitydesigner2.exe",
+        ];
+        COLOR_APPS.iter().any(|&a| exe == a)
     }
 }
 

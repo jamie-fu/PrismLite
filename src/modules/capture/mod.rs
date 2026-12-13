@@ -37,8 +37,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
-    VK_UP, VK_Z,
+    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
     IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic,
     IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetCursor,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetCursor, SetCursorPos,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW,
@@ -1203,31 +1203,54 @@ unsafe extern "system" fn capture_wnd_proc(
                 {
                     state.ann.undo();
                     { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
-                } else if state.has_sel
-                    && matches!(vk, x if x == VK_LEFT.0 || x == VK_RIGHT.0 || x == VK_UP.0 || x == VK_DOWN.0)
-                {
-                    // 方向键 1px 精调选区位置
-                    let (dx, dy) = if vk == VK_LEFT.0 {
-                        (-1, 0)
-                    } else if vk == VK_RIGHT.0 {
-                        (1, 0)
-                    } else if vk == VK_UP.0 {
-                        (0, -1)
+                } else if let Some((dx, dy)) = match vk {
+                    x if x == VK_LEFT.0 || x == VK_A.0 => Some((-1i32, 0i32)),
+                    x if x == VK_RIGHT.0 || x == VK_D.0 => Some((1, 0)),
+                    x if x == VK_UP.0 || x == VK_W.0 => Some((0, -1)),
+                    x if x == VK_DOWN.0 || x == VK_S.0 => Some((0, 1)),
+                    _ => None,
+                } {
+                    if state.has_sel {
+                        // 方向键 / WASD 1px 像素级微调：普通=平移、Shift=扩缩右下边、Ctrl=扩缩左上边
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let s = state.normalized_sel();
+                        state.sel_rect = if shift {
+                            RECT {
+                                left: s.left,
+                                top: s.top,
+                                right: (s.right + dx).clamp(s.left + 8, state.vw),
+                                bottom: (s.bottom + dy).clamp(s.top + 8, state.vh),
+                            }
+                        } else if ctrl {
+                            RECT {
+                                left: (s.left + dx).clamp(0, (s.right - 8).max(0)),
+                                top: (s.top + dy).clamp(0, (s.bottom - 8).max(0)),
+                                right: s.right,
+                                bottom: s.bottom,
+                            }
+                        } else {
+                            let w = s.right - s.left;
+                            let h = s.bottom - s.top;
+                            let nl = (s.left + dx).clamp(0, (state.vw - w).max(0));
+                            let nt = (s.top + dy).clamp(0, (state.vh - h).max(0));
+                            RECT {
+                                left: nl,
+                                top: nt,
+                                right: nl + w,
+                                bottom: nt + h,
+                            }
+                        };
+                        { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
                     } else {
-                        (0, 1)
-                    };
-                    let s = state.normalized_sel();
-                    let w = s.right - s.left;
-                    let h = s.bottom - s.top;
-                    let nl = (s.left + dx).clamp(0, (state.vw - w).max(0));
-                    let nt = (s.top + dy).clamp(0, (state.vh - h).max(0));
-                    state.sel_rect = RECT {
-                        left: nl,
-                        top: nt,
-                        right: nl + w,
-                        bottom: nt + h,
-                    };
-                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                        // 未框选（放大镜取色）阶段：1px 精准挪动十字准星与光标
+                        let nx = (state.cursor_px.0 + dx).clamp(0, (state.vw - 1).max(0));
+                        let ny = (state.cursor_px.1 + dy).clamp(0, (state.vh - 1).max(0));
+                        state.cursor_px = (nx, ny);
+                        let _ = SetCursorPos(state.vx + nx, state.vy + ny);
+                        state.partial = true;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
                 LRESULT(0)
             }
