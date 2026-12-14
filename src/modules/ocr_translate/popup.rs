@@ -294,7 +294,7 @@ impl OcrPopupState {
         // ============================================================
         let tab1_r = rect(rx + 16.0, 8.0, rx + 98.0, 40.0);
         let tab2_r = rect(rx + 104.0, 8.0, rx + 178.0, 40.0);
-        let tab_accent = rgb(0x07C160); // 微信翠绿指示条
+        let tab_accent = pal.accent; // 与全站统一使用棱光主题蓝
 
         let is_src = active_tab == OcrTab::Source;
         c.draw_text(
@@ -352,7 +352,7 @@ impl OcrPopupState {
         }
 
         let copy_r = rect(ww - 124.0, by0, ww - 16.0, by1);
-        let copy_bg = if self.copied_flash { rgb(0x059669) } else { tab_accent };
+        let copy_bg = if self.copied_flash { pal.accent_hover } else { pal.primary_btn_bg };
         let copy_label = if self.copied_flash {
             "已复制"
         } else if is_src {

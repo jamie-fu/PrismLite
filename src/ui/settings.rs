@@ -1312,7 +1312,7 @@ impl SettingsState {
                 let s = if st == 1 { "prism" } else { "wechat" };
                 self.shared.config.borrow_mut().toolbar.style = s.to_string();
                 self.save_and_notify(if st == 1 {
-                    "截图选框已切换为 SnowAir 科技蓝"
+                    "截图选框已切换为棱光科技蓝"
                 } else {
                     "截图选框已切换为微信经典翠绿"
                 });
@@ -3528,7 +3528,7 @@ fn draw_tab_appearance(
     c.draw_text("选框与完成风格", &c.font_body, rect(x + 16.0, r3, x + 200.0, r3 + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     let st_seg = rect(x + w - 186.0, r3 + 13.0, x + w - 16.0, r3 + 41.0);
     c.fill_rounded_rect(st_seg, 8.0, pal.segment_track);
-    let st_opts = [(0u8, "wechat", "微信翠绿"), (1, "prism", "科技蓝")];
+    let st_opts = [(1u8, "prism", "科技蓝"), (0, "wechat", "微信翠绿")];
     let sw2 = (st_seg.right - st_seg.left - 6.0) / 2.0;
     for (i, (code, key, lbl)) in st_opts.iter().enumerate() {
         let r = rect(st_seg.left + 3.0 + i as f32 * sw2, st_seg.top + 3.0, st_seg.left + 3.0 + (i + 1) as f32 * sw2, st_seg.bottom - 3.0);

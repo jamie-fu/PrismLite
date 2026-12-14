@@ -92,7 +92,7 @@ impl Default for ToolbarConfig {
         Self {
             size: "md".to_string(),
             align: "left".to_string(),
-            style: "wechat".to_string(),
+            style: "prism".to_string(),
             hidden_ids: Vec::new(),
         }
     }
