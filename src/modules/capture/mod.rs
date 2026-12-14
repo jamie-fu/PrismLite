@@ -37,8 +37,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_O,
-    VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Z,
+    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_O, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -109,7 +109,7 @@ impl TbBtn {
             Self::Arrow => "箭头标注",
             Self::Brush => "画笔涂鸦",
             Self::Mosaic => "马赛克打码",
-            Self::Text => "文字标注（点击输入，Enter 确认）",
+            Self::Text => "文字标注（点击输入，拖动或方向键可调位置）",
             Self::Number => "序号圆标（点击自动递增 ①②③）",
             Self::Eraser => "橡皮擦（点击或拖过标注即可删除）",
             Self::Thickness(2) => "细线宽",
@@ -162,6 +162,7 @@ enum DragMode {
     Selecting,
     MovingSel { ox: i32, oy: i32, orig: RECT },
     ResizingSel { handle: ResizeHandle, orig: RECT },
+    MovingText { idx: usize, ox: i32, oy: i32, orig: (i32, i32), moved: bool },
     DrawingStroke,
 }
 
@@ -203,6 +204,7 @@ struct CaptureState {
     // 标注与原位文字输入
     ann: AnnotationStack,
     editing_text_idx: Option<usize>,
+    selected_text_idx: Option<usize>,
     // 光标句柄集合
     cur_cross: HCURSOR,
     cur_hand: HCURSOR,
@@ -290,10 +292,48 @@ impl CaptureState {
 
     fn commit_text_edit(&mut self) {
         if let Some(idx) = self.editing_text_idx.take() {
-            if idx < self.ann.strokes.len() && self.ann.strokes[idx].text.trim().is_empty() {
-                self.ann.strokes.remove(idx);
+            if idx < self.ann.strokes.len() {
+                if self.ann.strokes[idx].text.trim().is_empty() {
+                    self.ann.strokes.remove(idx);
+                    self.selected_text_idx = None;
+                } else {
+                    self.selected_text_idx = Some(idx);
+                }
             }
         }
+    }
+
+    fn text_box_px(&self, idx: usize) -> Option<RECT> {
+        let s = self.ann.strokes.get(idx)?;
+        if s.kind != ToolKind::Text || s.points.is_empty() || s.text.is_empty() {
+            return None;
+        }
+        let (tx, ty) = s.points[0];
+        let fsz = s.font_size.clamp(10, 72) as f32;
+        let text_w: f32 = s
+            .text
+            .chars()
+            .map(|ch| if ch.is_ascii() { fsz * 0.60 } else { fsz * 1.02 })
+            .sum();
+        let w = (text_w + 12.0).max(32.0).round() as i32;
+        let h = (fsz * 1.45).max(24.0).round() as i32;
+        Some(RECT {
+            left: tx - 4,
+            top: ty - 2,
+            right: tx + w,
+            bottom: ty + h + 2,
+        })
+    }
+
+    fn hit_text_stroke(&self, x: i32, y: i32) -> Option<usize> {
+        for i in (0..self.ann.strokes.len()).rev() {
+            if let Some(r) = self.text_box_px(i) {
+                if x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4 {
+                    return Some(i);
+                }
+            }
+        }
+        None
     }
 
     fn crop_composited(&self) -> Option<(u32, u32, Vec<u8>)> {
@@ -332,20 +372,20 @@ impl CaptureState {
     fn handle_tb_click(&mut self, btn: TbBtn) {
         self.commit_text_edit();
         match btn {
-            TbBtn::Rect => toggle_tool(&mut self.ann.active_tool, ToolKind::Rect),
-            TbBtn::Ellipse => toggle_tool(&mut self.ann.active_tool, ToolKind::Ellipse),
-            TbBtn::Arrow => toggle_tool(&mut self.ann.active_tool, ToolKind::Arrow),
-            TbBtn::Brush => toggle_tool(&mut self.ann.active_tool, ToolKind::Brush),
-            TbBtn::Mosaic => toggle_tool(&mut self.ann.active_tool, ToolKind::Mosaic),
+            TbBtn::Rect => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Rect); }
+            TbBtn::Ellipse => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Ellipse); }
+            TbBtn::Arrow => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Arrow); }
+            TbBtn::Brush => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Brush); }
+            TbBtn::Mosaic => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Mosaic); }
             TbBtn::Text => toggle_tool(&mut self.ann.active_tool, ToolKind::Text),
-            TbBtn::Number => toggle_tool(&mut self.ann.active_tool, ToolKind::Number),
-            TbBtn::Eraser => toggle_tool(&mut self.ann.active_tool, ToolKind::Eraser),
+            TbBtn::Number => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Number); }
+            TbBtn::Eraser => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Eraser); }
             TbBtn::Thickness(t) => {
                 self.ann.active_thickness = t;
             }
             TbBtn::TextBold => {
                 self.ann.active_bold = !self.ann.active_bold;
-                if let Some(idx) = self.editing_text_idx {
+                if let Some(idx) = self.editing_text_idx.or(self.selected_text_idx) {
                     if let Some(s) = self.ann.strokes.get_mut(idx) {
                         s.bold = self.ann.active_bold;
                     }
@@ -353,7 +393,7 @@ impl CaptureState {
             }
             TbBtn::TextItalic => {
                 self.ann.active_italic = !self.ann.active_italic;
-                if let Some(idx) = self.editing_text_idx {
+                if let Some(idx) = self.editing_text_idx.or(self.selected_text_idx) {
                     if let Some(s) = self.ann.strokes.get_mut(idx) {
                         s.italic = self.ann.active_italic;
                     }
@@ -361,7 +401,7 @@ impl CaptureState {
             }
             TbBtn::FontSize(sz) => {
                 self.ann.active_font_size = sz;
-                if let Some(idx) = self.editing_text_idx {
+                if let Some(idx) = self.editing_text_idx.or(self.selected_text_idx) {
                     if let Some(s) = self.ann.strokes.get_mut(idx) {
                         s.font_size = sz;
                     }
@@ -369,13 +409,18 @@ impl CaptureState {
             }
             TbBtn::Color(i) => {
                 self.ann.active_color = COLOR_SWATCHES[i % COLOR_SWATCHES.len()];
-                if let Some(idx) = self.editing_text_idx {
+                if let Some(idx) = self.editing_text_idx.or(self.selected_text_idx) {
                     if let Some(s) = self.ann.strokes.get_mut(idx) {
                         s.color = self.ann.active_color;
                     }
                 }
             }
-            TbBtn::Undo => self.ann.undo(),
+            TbBtn::Undo => {
+                self.ann.undo();
+                if self.selected_text_idx.is_some_and(|i| i >= self.ann.strokes.len()) {
+                    self.selected_text_idx = None;
+                }
+            }
             TbBtn::Pin => {
                 if let Some((w, h, bgra)) = self.crop_composited() {
                     let r = self.normalized_sel();
@@ -566,6 +611,7 @@ impl CaptureState {
                 // 实时渲染抗锯齿矢量标注（含真实分块马赛克预览与原位文字光标）
                 for (i, s) in self.ann.strokes.iter().enumerate() {
                     let is_editing = self.editing_text_idx == Some(i);
+                    let is_selected = self.selected_text_idx == Some(i);
                     draw_stroke_d2d(
                         c,
                         s,
@@ -574,6 +620,7 @@ impl CaptureState {
                         self.vw,
                         self.vh,
                         is_editing,
+                        is_selected,
                     );
                 }
 
@@ -988,6 +1035,7 @@ pub fn start_session(
             hover_btn: None,
             ann: AnnotationStack::new(),
             editing_text_idx: None,
+            selected_text_idx: None,
             cur_cross,
             cur_hand,
             cur_move,
@@ -1129,11 +1177,17 @@ unsafe extern "system" fn capture_wnd_proc(
                         ResizeHandle::E | ResizeHandle::W => state.cur_we,
                     }
                 } else if state.has_sel && state.ann.active_tool == ToolKind::Text {
-                    state.cur_ibeam
+                    if state.hit_text_stroke(state.cursor_px.0, state.cursor_px.1).is_some() {
+                        state.cur_move
+                    } else {
+                        state.cur_ibeam
+                    }
                 } else if state.has_sel && state.ann.active_tool == ToolKind::Select {
                     let s = state.normalized_sel();
                     let (cx, cy) = state.cursor_px;
-                    if cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom {
+                    if state.hit_text_stroke(cx, cy).is_some()
+                        || (cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom)
+                    {
                         state.cur_move
                     } else {
                         state.cur_cross
@@ -1176,7 +1230,23 @@ unsafe extern "system" fn capture_wnd_proc(
                 }
 
                 if vk == VK_ESCAPE.0 {
-                    let _ = DestroyWindow(hwnd);
+                    if state.selected_text_idx.is_some() {
+                        state.selected_text_idx = None;
+                        state.partial = false;
+                        state.dirty.clear();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    } else {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                } else if (vk == VK_DELETE.0 || vk == VK_BACK.0) && state.selected_text_idx.is_some() {
+                    if let Some(idx) = state.selected_text_idx.take() {
+                        if idx < state.ann.strokes.len() {
+                            state.ann.strokes.remove(idx);
+                            state.partial = false;
+                            state.dirty.clear();
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
                 } else if vk == VK_C.0 && !state.has_sel {
                     let (r, g, b) = magnifier::sample_rgb(
                         &state.screen_bgra,
@@ -1216,6 +1286,9 @@ unsafe extern "system" fn capture_wnd_proc(
                     && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
                 {
                     state.ann.undo();
+                    if state.selected_text_idx.is_some_and(|i| i >= state.ann.strokes.len()) {
+                        state.selected_text_idx = None;
+                    }
                     { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
                 } else if let Some((dx, dy)) = match vk {
                     x if x == VK_LEFT.0 || x == VK_A.0 => Some((-1i32, 0i32)),
@@ -1225,11 +1298,23 @@ unsafe extern "system" fn capture_wnd_proc(
                     _ => None,
                 } {
                     if state.has_sel {
-                        // 方向键 / WASD 1px 像素级微调：普通=平移、Shift=扩缩右下边、Ctrl=扩缩左上边
                         let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                         let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                         let s = state.normalized_sel();
-                        state.sel_rect = if shift {
+                        if let Some(t_idx) = state.selected_text_idx {
+                            if let Some(st) = state.ann.strokes.get_mut(t_idx) {
+                                if !st.points.is_empty() {
+                                    let step = if shift { 10 } else if ctrl { 1 } else { 2 };
+                                    let (ox, oy) = st.points[0];
+                                    st.points[0] = (
+                                        (ox + dx * step).clamp(s.left, (s.right - 8).max(s.left)),
+                                        (oy + dy * step).clamp(s.top, (s.bottom - 12).max(s.top)),
+                                    );
+                                }
+                            }
+                        } else {
+                            // 方向键 / WASD 1px 像素级微调选区：普通=平移、Shift=扩缩右下边、Ctrl=扩缩左上边
+                            state.sel_rect = if shift {
                             RECT {
                                 left: s.left,
                                 top: s.top,
@@ -1255,6 +1340,7 @@ unsafe extern "system" fn capture_wnd_proc(
                                 bottom: nt + h,
                             }
                         };
+                        }
                         { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
                     } else {
                         // 未框选（放大镜取色）阶段：1px 精准挪动十字准星与光标
@@ -1284,13 +1370,26 @@ unsafe extern "system" fn capture_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
-                let x_dip = state.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
-                let y_dip = state.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x_dip = state.px_to_dip(x);
+                let y_dip = state.px_to_dip(y);
                 if state
                     .tb_box_dip
                     .is_some_and(|r| pt_in_rect(x_dip, y_dip, r))
                 {
                     return LRESULT(0);
+                }
+                if state.has_sel && matches!(state.ann.active_tool, ToolKind::Text | ToolKind::Select) {
+                    if let Some(hit_idx) = state.hit_text_stroke(x, y) {
+                        state.ann.active_tool = ToolKind::Text;
+                        state.editing_text_idx = Some(hit_idx);
+                        state.selected_text_idx = Some(hit_idx);
+                        state.partial = false;
+                        state.dirty.clear();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
                 }
                 state.commit_text_edit();
                 if state.has_sel && state.double_click_copy {
@@ -1335,10 +1434,31 @@ unsafe extern "system" fn capture_wnd_proc(
 
                 // 3. 已确认选区时的标注或平移
                 if state.has_sel {
-                    state.commit_text_edit();
                     let s = state.normalized_sel();
                     let in_sel = x >= s.left && x <= s.right && y >= s.top && y <= s.bottom;
+                    if matches!(state.ann.active_tool, ToolKind::Text | ToolKind::Select) {
+                        if let Some(hit_idx) = state.hit_text_stroke(x, y) {
+                            state.commit_text_edit();
+                            if hit_idx < state.ann.strokes.len() && !state.ann.strokes[hit_idx].points.is_empty() {
+                                let orig = state.ann.strokes[hit_idx].points[0];
+                                state.selected_text_idx = Some(hit_idx);
+                                state.drag_mode = DragMode::MovingText {
+                                    idx: hit_idx,
+                                    ox: x,
+                                    oy: y,
+                                    orig,
+                                    moved: false,
+                                };
+                                state.partial = false;
+                                state.dirty.clear();
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                                return LRESULT(0);
+                            }
+                        }
+                    }
+                    state.commit_text_edit();
                     if state.ann.active_tool == ToolKind::Text && in_sel {
+                        state.selected_text_idx = None;
                         state.ann.strokes.push(Stroke {
                             kind: ToolKind::Text,
                             color: state.ann.active_color,
@@ -1382,12 +1502,14 @@ unsafe extern "system" fn capture_wnd_proc(
                             font_size: 20,
                         });
                     } else if in_sel {
+                        state.selected_text_idx = None;
                         state.drag_mode = DragMode::MovingSel {
                             ox: x,
                             oy: y,
                             orig: s,
                         };
                     } else {
+                        state.selected_text_idx = None;
                         state.ann.strokes.clear();
                         state.drag_mode = DragMode::Selecting;
                         state.sel_start = (x, y);
@@ -1483,6 +1605,27 @@ unsafe extern "system" fn capture_wnd_proc(
                             ResizeHandle::W => r.left = x,
                         }
                         state.sel_rect = r;
+                    }
+                    DragMode::MovingText { idx, ox, oy, orig, moved } => {
+                        let moved_now = moved || (x - ox).abs() >= 3 || (y - oy).abs() >= 3;
+                        if moved_now {
+                            let s = state.normalized_sel();
+                            if let Some(st) = state.ann.strokes.get_mut(idx) {
+                                if !st.points.is_empty() {
+                                    st.points[0] = (
+                                        (orig.0 + (x - ox)).clamp(s.left, (s.right - 8).max(s.left)),
+                                        (orig.1 + (y - oy)).clamp(s.top, (s.bottom - 12).max(s.top)),
+                                    );
+                                }
+                            }
+                        }
+                        state.drag_mode = DragMode::MovingText {
+                            idx,
+                            ox,
+                            oy,
+                            orig,
+                            moved: moved_now,
+                        };
                     }
                     DragMode::DrawingStroke => {
                         if let Some(last) = state.ann.strokes.last_mut() {
@@ -1587,6 +1730,11 @@ unsafe extern "system" fn capture_wnd_proc(
                             return LRESULT(0);
                         }
                     }
+                } else if let DragMode::MovingText { idx, moved, .. } = state.drag_mode {
+                    if !moved && state.ann.active_tool == ToolKind::Text {
+                        state.editing_text_idx = Some(idx);
+                    }
+                    state.selected_text_idx = Some(idx);
                 } else if matches!(state.drag_mode, DragMode::ResizingSel { .. }) {
                     state.sel_rect = state.normalized_sel();
                 }
@@ -2067,6 +2215,7 @@ fn draw_stroke_d2d(
     vw: i32,
     vh: i32,
     is_editing: bool,
+    is_selected: bool,
 ) {
     if s.points.is_empty() {
         return;
@@ -2194,12 +2343,23 @@ fn draw_stroke_d2d(
             } else {
                 s.text.clone()
             };
-            let box_w = (display.chars().count() as f32 * fsz * 0.85 + 20.0).max(88.0);
+            let text_w: f32 = display
+                .chars()
+                .map(|ch| if ch.is_ascii() { fsz * 0.60 } else { fsz * 1.02 })
+                .sum();
+            let box_w = if is_editing {
+                (text_w + 20.0).max(88.0)
+            } else {
+                (text_w + 12.0).max(32.0)
+            };
             let box_h = (fsz * 1.45).max(24.0);
             let tr = rect(tx - 4.0, ty - 2.0, tx + box_w, ty + box_h + 2.0);
             if is_editing {
                 c.fill_rounded_rect(tr, 5.0, rgba(0x18181B, 0.76));
                 c.stroke_rounded_rect(tr, 5.0, 1.2, col);
+            } else if is_selected {
+                c.fill_rounded_rect(tr, 5.0, rgba(0x18181B, 0.22));
+                c.stroke_rounded_rect(tr, 5.0, 1.2, rgb(0x4B83E8));
             }
             c.draw_text_styled(
                 &display,
