@@ -1,36 +1,86 @@
 //! 置顶贴图窗口 (Pin)
 //! - 支持左键拖拽移动、滚轮缩放、Ctrl+滚轮调节透明度、双击或 Esc 立即销毁释放内存
+//! - 使用 Direct2D 渲染：1:1 原尺寸点对点锐利显示，缩放时自动启用 HIGH_QUALITY_CUBIC 双三次高质量插值
 
 use crate::core::lifecycle::{HOST_WINDOW_CLASS, WM_APP_PIN_ACTION};
+use crate::gfx::d2d::D2dCanvas;
 use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_PROPERTIES, ID2D1Bitmap};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, InvalidateRect,
-    PAINTSTRUCT, SRCCOPY, StretchDIBits, UpdateWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, HALFTONE,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_SIZEALL, LWA_ALPHA, LoadCursorW,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowW, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HWND_TOPMOST, IDC_SIZEALL,
+    LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTBUTTON,
-    TPM_RETURNCMD, TrackPopupMenuEx, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_BORDER, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    TPM_RETURNCMD, TrackPopupMenuEx, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 const PIN_CLASS: PCWSTR = w!("SnowAirLite_PinWnd_v1");
 
 struct PinState {
+    hwnd: HWND,
+    dpi: f32,
     width: i32,
     height: i32,
     bgra: Vec<u8>,
     scale: f32,
     alpha: u8,
+    canvas: Option<D2dCanvas>,
+    bmp: Option<ID2D1Bitmap>,
+}
+
+impl PinState {
+    fn ensure_gpu_bitmap(&mut self) {
+        if self.canvas.is_none() {
+            if let Ok(c) = D2dCanvas::new(self.hwnd, self.dpi) {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: self.dpi,
+                    dpiY: self.dpi,
+                };
+                let size = D2D_SIZE_U {
+                    width: self.width as u32,
+                    height: self.height as u32,
+                };
+                let pitch = (self.width * 4) as u32;
+                unsafe {
+                    self.bmp = c
+                        .rt
+                        .CreateBitmap(size, Some(self.bgra.as_ptr() as *const _), pitch, &props)
+                        .ok();
+                }
+                self.canvas = Some(c);
+            }
+        }
+    }
+}
+
+impl Drop for PinState {
+    fn drop(&mut self) {
+        self.bmp = None;
+        self.canvas = None;
+    }
 }
 
 /// 创建独立置顶贴图窗口（拥有自己的像素拷贝，关闭即彻底 Drop 释放）
@@ -54,11 +104,15 @@ pub fn create_pin_window(x: i32, y: i32, width: i32, height: i32, bgra: Vec<u8>)
         let _ = RegisterClassExW(&wc);
 
         let state = Box::new(PinState {
+            hwnd: HWND::default(),
+            dpi: 96.0,
             width,
             height,
             bgra,
             scale: 1.0,
             alpha: 255,
+            canvas: None,
+            bmp: None,
         });
         let ptr = Box::into_raw(state);
 
@@ -80,6 +134,8 @@ pub fn create_pin_window(x: i32, y: i32, width: i32, height: i32, bgra: Vec<u8>)
             return;
         };
 
+        (*ptr).hwnd = hwnd;
+        (*ptr).dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let _ = SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -191,41 +247,91 @@ unsafe extern "system" fn pin_wnd_proc(
                 }
                 LRESULT(0)
             }
+            WM_SIZE => {
+                let cw = (lparam.0 & 0xFFFF) as u32;
+                let ch = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if let Some(c) = &state.canvas {
+                    c.resize(cw, ch);
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                if new_dpi >= 96.0 {
+                    state.dpi = new_dpi;
+                    // 重新以新 DPI 绑定位图，保证 DIP 尺寸一致
+                    state.bmp = None;
+                    state.canvas = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut rc);
-                let dst_w = (rc.right - rc.left).max(1);
-                let dst_h = (rc.bottom - rc.top).max(1);
+                let mut crc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut crc);
+                let dst_w = (crc.right - crc.left).max(1);
+                let dst_h = (crc.bottom - crc.top).max(1);
 
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: state.width,
-                        biHeight: -state.height, // Top-Down
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                state.ensure_gpu_bitmap();
+                let mut d2d_ok = false;
+                if let (Some(c), Some(bmp)) = (&state.canvas, &state.bmp) {
+                    let dpi_scale = state.dpi.max(96.0) / 96.0;
+                    let dst = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: dst_w as f32 / dpi_scale,
+                        bottom: dst_h as f32 / dpi_scale,
+                    };
+                    let src = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: state.width as f32 / dpi_scale,
+                        bottom: state.height as f32 / dpi_scale,
+                    };
+                    let is_exact = dst_w == state.width && dst_h == state.height;
+                    c.rt.BeginDraw();
+                    c.draw_bitmap_scaled(bmp, dst, src, is_exact);
+                    if c.rt.EndDraw(None, None).is_ok() {
+                        d2d_ok = true;
+                    } else {
+                        state.bmp = None;
+                        state.canvas = None;
+                    }
+                }
+
+                if !d2d_ok {
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: state.width,
+                            biHeight: -state.height, // Top-Down
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let _ = StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    dst_w,
-                    dst_h,
-                    0,
-                    0,
-                    state.width,
-                    state.height,
-                    Some(state.bgra.as_ptr() as *const std::ffi::c_void),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+                    };
+                    let _ = StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        state.width,
+                        state.height,
+                        Some(state.bgra.as_ptr() as *const std::ffi::c_void),
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }

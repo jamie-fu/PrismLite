@@ -8,12 +8,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
+use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -25,14 +29,15 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{Interface, PCWSTR, Result, w};
 
 /// 绑定到单个窗口生命周期的 Direct2D + DirectWrite 绘图器；窗口销毁时整块 Drop 释放全部 COM 资源
 pub struct D2dCanvas {
     pub factory: ID2D1Factory,
     #[allow(dead_code)]
     pub dwrite: IDWriteFactory,
-    pub rt: ID2D1HwndRenderTarget,
+    pub rt: ID2D1RenderTarget,
+    hwnd_rt: Option<ID2D1HwndRenderTarget>,
     pub brush: ID2D1SolidColorBrush,
     // 常用字体格式（纯 Windows 原生 Microsoft YaHei UI / Consolas，零字体打包体积）
     pub font_brand: IDWriteTextFormat,
@@ -73,9 +78,43 @@ impl D2dCanvas {
                 presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
             };
 
-            let rt = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
-            rt.SetDpi(dpi, dpi);
+            let hwnd_rt = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+            let rt: ID2D1RenderTarget = hwnd_rt.cast()?;
+            Self::init_with_rt(factory, dwrite, rt, Some(hwnd_rt), dpi)
+        }
+    }
 
+    /// 创建基于 WIC 离屏位图的 Direct2D 渲染画布（用于高画质抗锯齿导出合成，用完即 Drop）
+    pub fn from_wic_bitmap(wic_bmp: &IWICBitmap, dpi: f32) -> Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+            let rt = factory.CreateWicBitmapRenderTarget(wic_bmp, &rt_props)?;
+            Self::init_with_rt(factory, dwrite, rt, None, dpi)
+        }
+    }
+
+    unsafe fn init_with_rt(
+        factory: ID2D1Factory,
+        dwrite: IDWriteFactory,
+        rt: ID2D1RenderTarget,
+        hwnd_rt: Option<ID2D1HwndRenderTarget>,
+        dpi: f32,
+    ) -> Result<Self> {
+        unsafe {
+            rt.SetDpi(dpi, dpi);
             let brush = rt.CreateSolidColorBrush(&Palette::LIGHT.text_primary, None)?;
 
             let font_brand = make_format(
@@ -132,6 +171,7 @@ impl D2dCanvas {
                 factory,
                 dwrite,
                 rt,
+                hwnd_rt,
                 brush,
                 font_brand,
                 font_title,
@@ -145,11 +185,51 @@ impl D2dCanvas {
     }
 
     pub fn resize(&self, width_px: u32, height_px: u32) {
+        if let Some(hrt) = &self.hwnd_rt {
+            unsafe {
+                let _ = hrt.Resize(&D2D_SIZE_U {
+                    width: width_px.max(1),
+                    height: height_px.max(1),
+                });
+            }
+        }
+    }
+
+    /// 绘制位图：1:1 原尺寸时使用最近邻保持点对点锐利，缩放时优先使用双三次高质量插值
+    pub fn draw_bitmap_scaled(
+        &self,
+        bmp: &ID2D1Bitmap,
+        dst: D2D_RECT_F,
+        src: D2D_RECT_F,
+        is_exact_1to1: bool,
+    ) {
         unsafe {
-            let _ = self.rt.Resize(&D2D_SIZE_U {
-                width: width_px.max(1),
-                height: height_px.max(1),
-            });
+            if is_exact_1to1 {
+                self.rt.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    Some(&src),
+                );
+            } else if let Ok(dc) = self.rt.cast::<ID2D1DeviceContext>() {
+                dc.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    Some(&src),
+                    None,
+                );
+            } else {
+                self.rt.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            }
         }
     }
 

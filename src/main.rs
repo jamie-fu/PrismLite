@@ -744,22 +744,23 @@ unsafe extern "system" fn host_wnd_proc(
 
         match msg {
             WM_CLIPBOARDUPDATE => {
-                let _ = handle_clipboard_update(&mut state.clip_ring.borrow_mut());
-                if state.clip_popup_hwnd.is_some() {
-                    let theme = state.config.borrow().theme.clone();
-                    let ring = state.clip_ring.borrow();
-                    clip_popup::show_or_update(
-                        hwnd,
-                        &mut state.clip_popup_hwnd,
-                        ring.entries(),
-                        ring.capacity(),
-                        0,
-                        &theme,
-                        false,
-                    );
-                }
-                if let Some(sw) = state.settings_hwnd {
-                    ui::settings::refresh_live(sw, &state.config.borrow().theme);
+                if handle_clipboard_update(&mut state.clip_ring.borrow_mut()).is_some() {
+                    if state.clip_popup_hwnd.is_some() {
+                        let theme = state.config.borrow().theme.clone();
+                        let ring = state.clip_ring.borrow();
+                        clip_popup::show_or_update(
+                            hwnd,
+                            &mut state.clip_popup_hwnd,
+                            ring.entries(),
+                            ring.capacity(),
+                            0,
+                            &theme,
+                            false,
+                        );
+                    }
+                    if let Some(sw) = state.settings_hwnd {
+                        ui::settings::refresh_live(sw, &state.config.borrow().theme);
+                    }
                 }
                 LRESULT(0)
             }
@@ -797,7 +798,7 @@ unsafe extern "system" fn host_wnd_proc(
                     (r.len(), r.capacity())
                 };
                 if len > 0 {
-                    let slot_idx = wparam.0 % len;
+                    let slot_idx = wparam.0 % len.min(8);
                     let is_replace = lparam.0 != 0;
                     if is_replace {
                         let entry_opt = state.clip_ring.borrow().entries().get(slot_idx).cloned();

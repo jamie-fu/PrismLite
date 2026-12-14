@@ -34,6 +34,10 @@ use windows::Win32::Graphics::Gdi::{
     GdiFlush, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC,
     SRCCOPY, SelectObject,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -352,7 +356,22 @@ impl CaptureState {
             out[d_off..d_off + dst_stride]
                 .copy_from_slice(&self.screen_bgra[s_off..s_off + dst_stride]);
         }
-        self.ann.composite_onto_bgra(&mut out, w, h, r.left, r.top);
+        if !self.ann.strokes.is_empty()
+            && !composite_annotations_d2d(
+                &mut out,
+                w,
+                h,
+                r.left,
+                r.top,
+                self.dpi,
+                &self.ann.strokes,
+                &self.screen_bgra,
+                self.vw,
+                self.vh,
+            )
+        {
+            self.ann.composite_onto_bgra(&mut out, w, h, r.left, r.top);
+        }
         Some((w as u32, h as u32, out))
     }
 
@@ -619,6 +638,8 @@ impl CaptureState {
                         &self.screen_bgra,
                         self.vw,
                         self.vh,
+                        0,
+                        0,
                         is_editing,
                         is_selected,
                     );
@@ -2206,7 +2227,64 @@ pub fn draw_capture_tool_icon(c: &D2dCanvas, id: &str, r: D2D_RECT_F, col: D2D1_
     }
 }
 
-/// 实时绘制 Direct2D 抗锯齿标注（马赛克采用真实采样色块预览，文字带原位编辑框）
+/// 使用 Direct2D + WIC 离屏渲染将标注以亚像素抗锯齿合成到裁剪后的 BGRA 缓冲（与预览 100% 一致）
+#[allow(clippy::too_many_arguments)]
+fn composite_annotations_d2d(
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    ox: i32,
+    oy: i32,
+    dpi: f32,
+    strokes: &[Stroke],
+    screen_bgra: &[u8],
+    vw: i32,
+    vh: i32,
+) -> bool {
+    if w <= 0 || h <= 0 || out.len() < (w * h * 4) as usize {
+        return false;
+    }
+    let stride = (w * 4) as u32;
+    let scale = dpi.max(96.0) / 96.0;
+    unsafe {
+        let Ok(factory): windows::core::Result<IWICImagingFactory> =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(wic_bmp) = factory.CreateBitmapFromMemory(
+            w as u32,
+            h as u32,
+            &GUID_WICPixelFormat32bppPBGRA,
+            stride,
+            out,
+        ) else {
+            return false;
+        };
+        let Ok(canvas) = D2dCanvas::from_wic_bitmap(&wic_bmp, dpi) else {
+            return false;
+        };
+        canvas.rt.BeginDraw();
+        for s in strokes {
+            draw_stroke_d2d(&canvas, s, scale, screen_bgra, vw, vh, ox, oy, false, false);
+        }
+        if canvas.rt.EndDraw(None, None).is_err() {
+            return false;
+        }
+        drop(canvas);
+        if wic_bmp.CopyPixels(std::ptr::null(), stride, out).is_err() {
+            return false;
+        }
+        // 保持 32bpp BGRA 完全不透明，避免抗锯齿边缘 Alpha 影响 CF_DIB / PNG
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        true
+    }
+}
+
+/// 实时绘制 Direct2D 抗锯齿标注（同时供全屏预览与离屏高画质导出复用）
+#[allow(clippy::too_many_arguments)]
 fn draw_stroke_d2d(
     c: &D2dCanvas,
     s: &Stroke,
@@ -2214,6 +2292,8 @@ fn draw_stroke_d2d(
     screen_bgra: &[u8],
     vw: i32,
     vh: i32,
+    ox: i32,
+    oy: i32,
     is_editing: bool,
     is_selected: bool,
 ) {
@@ -2228,10 +2308,10 @@ fn draw_stroke_d2d(
             let (x1, y1) = *s.points.last().unwrap();
             c.stroke_rounded_rect(
                 rect(
-                    x0.min(x1) as f32 / scale,
-                    y0.min(y1) as f32 / scale,
-                    x0.max(x1) as f32 / scale,
-                    y0.max(y1) as f32 / scale,
+                    (x0.min(x1) - ox) as f32 / scale,
+                    (y0.min(y1) - oy) as f32 / scale,
+                    (x0.max(x1) - ox) as f32 / scale,
+                    (y0.max(y1) - oy) as f32 / scale,
                 ),
                 2.5,
                 sw,
@@ -2243,20 +2323,20 @@ fn draw_stroke_d2d(
             let (x1, y1) = *s.points.last().unwrap();
             c.stroke_ellipse(
                 rect(
-                    x0.min(x1) as f32 / scale,
-                    y0.min(y1) as f32 / scale,
-                    x0.max(x1) as f32 / scale,
-                    y0.max(y1) as f32 / scale,
+                    (x0.min(x1) - ox) as f32 / scale,
+                    (y0.min(y1) - oy) as f32 / scale,
+                    (x0.max(x1) - ox) as f32 / scale,
+                    (y0.max(y1) - oy) as f32 / scale,
                 ),
                 sw,
                 col,
             );
         }
         ToolKind::Arrow if s.points.len() >= 2 => {
-            let ax = s.points[0].0 as f32 / scale;
-            let ay = s.points[0].1 as f32 / scale;
-            let bx = s.points.last().unwrap().0 as f32 / scale;
-            let by = s.points.last().unwrap().1 as f32 / scale;
+            let ax = (s.points[0].0 - ox) as f32 / scale;
+            let ay = (s.points[0].1 - oy) as f32 / scale;
+            let bx = (s.points.last().unwrap().0 - ox) as f32 / scale;
+            let by = (s.points.last().unwrap().1 - oy) as f32 / scale;
             c.draw_line(ax, ay, bx, by, sw, col);
             let dx = bx - ax;
             let dy = by - ay;
@@ -2281,10 +2361,10 @@ fn draw_stroke_d2d(
         ToolKind::Brush if s.points.len() >= 2 => {
             for seg in s.points.windows(2) {
                 c.draw_line(
-                    seg[0].0 as f32 / scale,
-                    seg[0].1 as f32 / scale,
-                    seg[1].0 as f32 / scale,
-                    seg[1].1 as f32 / scale,
+                    (seg[0].0 - ox) as f32 / scale,
+                    (seg[0].1 - oy) as f32 / scale,
+                    (seg[1].0 - ox) as f32 / scale,
+                    (seg[1].1 - oy) as f32 / scale,
                     sw,
                     col,
                 );
@@ -2318,10 +2398,10 @@ fn draw_stroke_d2d(
                     let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
                     c.fill_rect(
                         rect(
-                            x as f32 / scale,
-                            y as f32 / scale,
-                            nx as f32 / scale,
-                            ny as f32 / scale,
+                            (x - ox) as f32 / scale,
+                            (y - oy) as f32 / scale,
+                            (nx - ox) as f32 / scale,
+                            (ny - oy) as f32 / scale,
                         ),
                         rgb(hex),
                     );
@@ -2331,8 +2411,8 @@ fn draw_stroke_d2d(
             }
         }
         ToolKind::Text => {
-            let tx = s.points[0].0 as f32 / scale;
-            let ty = s.points[0].1 as f32 / scale;
+            let tx = (s.points[0].0 - ox) as f32 / scale;
+            let ty = (s.points[0].1 - oy) as f32 / scale;
             let fsz = (s.font_size.clamp(10, 72) as f32) / scale;
             let display = if is_editing {
                 if s.text.is_empty() {
@@ -2377,8 +2457,8 @@ fn draw_stroke_d2d(
             );
         }
         ToolKind::Number => {
-            let cx = s.points[0].0 as f32 / scale;
-            let cy = s.points[0].1 as f32 / scale;
+            let cx = (s.points[0].0 - ox) as f32 / scale;
+            let cy = (s.points[0].1 - oy) as f32 / scale;
             let nr = rect(cx - 12.0, cy - 12.0, cx + 12.0, cy + 12.0);
             c.fill_rounded_rect(nr, 12.0, col);
             c.draw_text(
