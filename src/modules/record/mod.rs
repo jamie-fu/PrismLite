@@ -585,8 +585,8 @@ unsafe extern "system" fn border_wnd_proc(
                 let mut rc = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
                 let is_rec = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0;
-                // BGR 字节序：冰川蓝 #1D6FF2 -> 0x00F2_6F1D；录制红 #EF4444 -> 0x0044_44EF
-                let border_cr = if is_rec { 0x0044_44EF } else { 0x00F2_6F1D };
+                // BGR 字节序：克制钴蓝 #2558B8 -> 0x00B8_5825；录制红 #EF4444 -> 0x0044_44EF
+                let border_cr = if is_rec { 0x0044_44EF } else { 0x00B8_5825 };
                 let b_brush = CreateSolidBrush(COLORREF(border_cr));
                 let t_brush = CreateSolidBrush(COLORREF(TRANSPARENT_KEY));
                 let _ = FillRect(hdc, &rc, b_brush);

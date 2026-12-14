@@ -1373,25 +1373,17 @@ impl SettingsState {
         // ============================================================
         c.fill_rect(rect(0.0, 0.0, NAV_WIDTH, h), pal.rail_bg);
 
-        let aura_inner = if is_warm_aura {
-            rgba(0xF59E0B, if pal.is_dark { 0.22 } else { 0.16 })
-        } else {
-            rgba(0x1D6FF2, if pal.is_dark { 0.20 } else { 0.12 })
-        };
-        let aura_outer = if is_warm_aura {
-            rgba(0xF59E0B, 0.0)
-        } else {
-            rgba(0x60B5FF, 0.0)
-        };
-        c.fill_radial_aura(
-            rect(0.0, 0.0, w, 120.0),
-            w * 0.24,
-            0.0,
-            w * 0.48,
-            112.0,
-            aura_inner,
-            aura_outer,
-        );
+        if is_warm_aura {
+            c.fill_radial_aura(
+                rect(0.0, 0.0, w, 100.0),
+                w * 0.24,
+                0.0,
+                w * 0.44,
+                96.0,
+                rgba(0xD97706, if pal.is_dark { 0.14 } else { 0.09 }),
+                rgba(0xD97706, 0.0),
+            );
+        }
         c.draw_line(NAV_WIDTH, 0.0, NAV_WIDTH, h, 1.0, pal.rail_border);
 
         // ============================================================
@@ -1477,7 +1469,7 @@ impl SettingsState {
                     c.fill_rounded_rect(
                         rect(ir.left, ir.top + 1.5, ir.right, ir.bottom + 2.0),
                         10.0,
-                        rgba(0x0F172A, if pal.is_dark { 0.28 } else { 0.05 }),
+                        rgba(0x18181B, if pal.is_dark { 0.28 } else { 0.045 }),
                     );
                     c.fill_rounded_rect(ir, 10.0, pal.rail_item_active_bg);
                     c.stroke_rounded_rect(ir, 10.0, 1.0, pal.card_border);
@@ -3316,9 +3308,9 @@ fn draw_tab_appearance(
     let gap = 12.0;
     let cw4 = (w - 32.0 - gap * 3.0) / 4.0;
     let modes = [
-        ("浅色", HitAction::SetThemeLight, cfg.theme == "light" && !cfg.eye_care.blue_light_enabled, rgb(0xECEFF4), rgb(0xFFFFFF), rgb(0x1D6FF2)),
-        ("深色", HitAction::SetThemeDark, cfg.theme == "dark" && !cfg.eye_care.blue_light_enabled, rgb(0x1C2028), rgb(0x272D38), rgb(0x4DA3FF)),
-        ("自动", HitAction::SetThemeSystem, cfg.theme == "system" && !cfg.eye_care.blue_light_enabled, rgb(0xE6EAF0), rgb(0x232730), rgb(0x1D6FF2)),
+        ("浅色", HitAction::SetThemeLight, cfg.theme == "light" && !cfg.eye_care.blue_light_enabled, rgb(0xF2F2F4), rgb(0xFFFFFF), rgb(0x2558B8)),
+        ("深色", HitAction::SetThemeDark, cfg.theme == "dark" && !cfg.eye_care.blue_light_enabled, rgb(0x18181B), rgb(0x25252A), rgb(0x689BF2)),
+        ("自动", HitAction::SetThemeSystem, cfg.theme == "system" && !cfg.eye_care.blue_light_enabled, rgb(0xE8E8EC), rgb(0x1E1E22), rgb(0x2558B8)),
         ("暖光护眼", HitAction::SetThemeWarmEye, cfg.eye_care.blue_light_enabled, rgb(0xFFF3DB), rgb(0xFFFBF2), rgb(0xF59E0B)),
     ];
     for (i, (lbl, act, sel, left_bg, right_bg, dot_col)) in modes.iter().enumerate() {
@@ -3547,7 +3539,7 @@ fn draw_card(c: &D2dCanvas, pal: &Palette, r: D2D_RECT_F, radius: f32) {
     c.fill_rounded_rect(
         rect(r.left, r.top + 1.0, r.right, r.bottom + 1.5),
         radius,
-        rgba(0x0F172A, if pal.is_dark { 0.22 } else { 0.035 }),
+        rgba(0x18181B, if pal.is_dark { 0.22 } else { 0.035 }),
     );
     c.fill_rounded_rect(r, radius, pal.card_bg);
     c.stroke_rounded_rect(r, radius, 1.0, pal.card_border);

@@ -117,7 +117,7 @@ impl OcrPopupState {
                 let _ = DeleteObject(self.edit_brush.into());
             }
             // 与右侧卡片背景完全融为一体（COLORREF = 0x00BBGGRR）
-            let col = if is_dark { COLORREF(0x0022_1C19) } else { COLORREF(0x00FF_FFFF) };
+            let col = if is_dark { COLORREF(0x0022_1E1E) } else { COLORREF(0x00FF_FFFF) };
             self.edit_brush = CreateSolidBrush(col);
             self.brush_is_dark = is_dark;
         }
@@ -239,7 +239,7 @@ impl OcrPopupState {
         // 左栏：微信同款原图对照画布（仅截图 OCR 模式）
         // ============================================================
         if is_split {
-            let left_bg = if pal.is_dark { rgb(0x111827) } else { rgb(0xF1F5F9) };
+            let left_bg = if pal.is_dark { rgb(0x141417) } else { rgb(0xF3F3F5) };
             c.fill_rect(rect(0.0, 0.0, LEFT_PANE_W, wh), left_bg);
 
             // 左栏顶部轻量标识（同时支持拖拽）

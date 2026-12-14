@@ -577,9 +577,9 @@ impl CaptureState {
                     );
                 }
 
-                // 选区外框（微信翠绿 #07C160 或 SnowAir 蓝 #38BDF8，贴边内缩防止裁剪）
+                // 选区外框（微信翠绿 #07C160 或克制钴蓝 #4B83E8，贴边内缩防止裁剪）
                 let is_wechat = self.toolbar_cfg.style != "prism";
-                let frame_col = if is_wechat { rgb(0x07C160) } else { rgb(0x38BDF8) };
+                let frame_col = if is_wechat { rgb(0x07C160) } else { rgb(0x4B83E8) };
                 let bl = sel_l.max(1.2);
                 let bt = sel_t.max(1.2);
                 let br = sel_r.min((w_dip - 1.2).max(bl + 1.0));
@@ -628,7 +628,7 @@ impl CaptureState {
                 };
                 let px = sel_l.clamp(6.0, (w_dip - pill_w - 6.0).max(6.0));
                 let pill = rect(px, pill_y, px + pill_w, pill_y + 20.0);
-                c.fill_rounded_rect(pill, 4.0, rgba(0x0F172A, 0.84));
+                c.fill_rounded_rect(pill, 4.0, rgba(0x18181B, 0.84));
                 c.draw_text(&dim_text, &c.font_mono, pill, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
             } else {
                 c.fill_rect(rect(0.0, 0.0, w_dip, h_dip), mask_col);
@@ -641,7 +641,7 @@ impl CaptureState {
                 let guide_col = if self.toolbar_cfg.style != "prism" {
                     rgba(0x07C160, 0.55)
                 } else {
-                    rgba(0x38BDF8, 0.55)
+                    rgba(0x4B83E8, 0.55)
                 };
                 c.draw_line(0.0, gy, w_dip, gy, 1.0, guide_col);
                 c.draw_line(gx, 0.0, gx, h_dip, 1.0, guide_col);
@@ -654,7 +654,7 @@ impl CaptureState {
                 let hw = if self.purpose == CapturePurpose::RecordPick { 410.0 } else { 490.0 };
                 let hx = ((w_dip - hw) * 0.5).max(12.0);
                 let hr = rect(hx, 14.0, hx + hw, 42.0);
-                c.fill_rounded_rect(hr, 14.0, rgba(0x0F172A, 0.84));
+                c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
                 c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
                 c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
             }
@@ -1910,7 +1910,7 @@ fn draw_icon_toolbar(
                 (y0 - tip_h - 6.0).max(6.0)
             };
             let tip_r = rect(tx, ty, tx + tip_w, ty + tip_h);
-            c.fill_rounded_rect(tip_r, 6.0, rgba(0x0F172A, 0.92));
+            c.fill_rounded_rect(tip_r, 6.0, rgba(0x18181B, 0.92));
             c.draw_text(label, &c.font_small, tip_r, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
         }
     }
@@ -2198,7 +2198,7 @@ fn draw_stroke_d2d(
             let box_h = (fsz * 1.45).max(24.0);
             let tr = rect(tx - 4.0, ty - 2.0, tx + box_w, ty + box_h + 2.0);
             if is_editing {
-                c.fill_rounded_rect(tr, 5.0, rgba(0x0F172A, 0.72));
+                c.fill_rounded_rect(tr, 5.0, rgba(0x18181B, 0.76));
                 c.stroke_rounded_rect(tr, 5.0, 1.2, col);
             }
             c.draw_text_styled(
@@ -2269,7 +2269,7 @@ fn draw_magnifier_hud(
     };
 
     let card = rect(x0, y0, x0 + hud_w, y0 + hud_h);
-    c.fill_rounded_rect(card, 8.0, rgba(0x0F172A, 0.94));
+    c.fill_rounded_rect(card, 8.0, rgba(0x18181B, 0.94));
 
     let half_c = cols / 2;
     let half_r = rows / 2;
@@ -2308,7 +2308,7 @@ fn draw_magnifier_hud(
         x0 + (half_c + 1) as f32 * cell,
         y0 + (half_r + 1) as f32 * cell,
     );
-    c.stroke_rounded_rect(center_box, 0.0, 1.8, rgb(0x38BDF8));
+    c.stroke_rounded_rect(center_box, 0.0, 1.8, rgb(0x4B83E8));
 
     let (r, g, b) = magnifier::sample_rgb(bgra, vw, vh, cx_px, cy_px);
     let hex = magnifier::format_hex(r, g, b);
@@ -2327,7 +2327,7 @@ fn draw_magnifier_hud(
         "按 C 取色",
         &c.font_small,
         rect(x0 + 8.0, iy + 4.0, x0 + hud_w - 8.0, iy + 22.0),
-        rgb(0x38BDF8),
+        rgb(0x689BF2),
         ALIGN_RIGHT,
         VALIGN_CENTER,
     );
@@ -2344,7 +2344,7 @@ fn draw_magnifier_hud(
         VALIGN_CENTER,
     );
 
-    c.stroke_rounded_rect(card, 8.0, 1.0, rgba(0x38BDF8, 0.55));
+    c.stroke_rounded_rect(card, 8.0, 1.0, rgba(0x4B83E8, 0.50));
 }
 
 #[inline]
