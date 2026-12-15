@@ -12,10 +12,13 @@ use crate::core::hotkey::{HotkeyAction, format_vk_combo};
 use crate::core::lifecycle::{
     WM_APP_CONFIG_CHANGED, WM_APP_HISTORY_MUTATED, WM_APP_PANEL_TRANSLATE_DONE,
     WM_APP_PREVIEW_EYECARE, WM_APP_SETTINGS_CLOSED, WM_APP_SUSPEND_HOTKEYS, WM_APP_TRIGGER_ACTION,
-    current_working_set_mb, load_app_icon,
+    WM_APP_UPDATE_CHECK_DONE, current_working_set_mb, load_app_icon,
 };
 use crate::core::theme::{Palette, apply_window_chrome, resolve_palette, rgb, rgba};
-use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, D2dCanvas, VALIGN_CENTER};
+use crate::core::updater::{self, ReleaseInfo};
+use crate::gfx::d2d::{
+    ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, D2dCanvas, VALIGN_CENTER, VALIGN_TOP,
+};
 use crate::gfx::wic;
 use crate::modules::capture::pin;
 use crate::modules::clipboard::listener::{write_entry_to_clipboard, write_unicode_text};
@@ -199,6 +202,8 @@ enum HitAction {
     ToggleTripleSpaceTranslate,
     ToggleLaunchAtStartup,
     TogglePortableMode,
+    CheckForUpdate,
+    OpenUpdateDownload,
     // 快捷键页
     ResetAllHotkeys,
     StartRecordHotkey(HotkeySlot),
@@ -281,6 +286,9 @@ struct SettingsState {
     thumb_cache: HashMap<String, Option<ID2D1Bitmap>>,
     // 快捷键实时录制状态
     recording_hotkey: Option<HotkeySlot>,
+    // 版本更新检查状态
+    update_checking: bool,
+    update_result: Option<Result<ReleaseInfo, String>>,
     // 原生子输入框字体与背景画刷
     edit_font: HFONT,
     edit_bg_brush: HBRUSH,
@@ -600,6 +608,28 @@ impl SettingsState {
                 let _ = PostMessageW(
                     Some(HWND(self_hwnd_raw as *mut std::ffi::c_void)),
                     WM_APP_PANEL_TRANSLATE_DONE,
+                    WPARAM(Box::into_raw(res) as usize),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.status_hint = Some("正在从 GitHub Releases 检查最新版本...".to_string());
+        self.invalidate();
+
+        let self_hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let res = Box::new(updater::check_latest_release());
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self_hwnd_raw as *mut std::ffi::c_void)),
+                    WM_APP_UPDATE_CHECK_DONE,
                     WPARAM(Box::into_raw(res) as usize),
                     LPARAM(0),
                 );
@@ -1179,6 +1209,21 @@ impl SettingsState {
                 };
                 self.save_and_notify(hint);
             }
+            HitAction::CheckForUpdate => {
+                if self.active_tab != NavTab::Features {
+                    self.handle_click(HitAction::SelectTab(NavTab::Features));
+                }
+                self.start_update_check();
+            }
+            HitAction::OpenUpdateDownload => {
+                let url = match &self.update_result {
+                    Some(Ok(info)) => info.download_url.clone(),
+                    _ => updater::RELEASES_PAGE_URL.to_string(),
+                };
+                open_path_shell(&url, false);
+                self.status_hint = Some("已在默认浏览器打开 GitHub Releases 下载页面".to_string());
+                self.invalidate();
+            }
             // === 快捷键页 ===
             HitAction::ResetAllHotkeys => {
                 self.shared.config.borrow_mut().hotkeys = HotkeyConfig::default();
@@ -1345,6 +1390,8 @@ impl SettingsState {
         let search_cat = self.search_category;
         let hist_filter = self.history_filter;
         let rec_hk = self.recording_hotkey;
+        let update_checking = self.update_checking;
+        let update_result = self.update_result.clone();
         let source_lang = self.source_lang.clone();
         let translating = self.translating;
         let draft_len = self.translate_draft_len;
@@ -1502,19 +1549,35 @@ impl SettingsState {
             ny += 12.0;
         }
 
-        // 左下角版本与实时工作集
+        // 左下角版本与实时工作集（点击版本号可跳转并检查更新）
+        let has_new_ver = matches!(&update_result, Some(Ok(info)) if info.has_update);
+        let ver_r = rect(16.0, h - 32.0, 142.0, h - 10.0);
+        let ver_hover = hover == Some(HitAction::CheckForUpdate);
+        let ver_label = if has_new_ver {
+            format!("v{} · 有新版", updater::CURRENT_VERSION)
+        } else {
+            format!("v{} · 检查更新", updater::CURRENT_VERSION)
+        };
         c.draw_text(
-            "v0.2.0 Lite",
+            &ver_label,
             &c.font_mono,
-            rect(20.0, h - 30.0, 120.0, h - 12.0),
-            pal.text_muted,
+            rect(20.0, h - 30.0, 142.0, h - 12.0),
+            if has_new_ver || ver_hover {
+                pal.accent
+            } else {
+                pal.text_muted
+            },
             ALIGN_LEFT,
             VALIGN_CENTER,
         );
+        zones.push(HitZone {
+            rect: ver_r,
+            action: HitAction::CheckForUpdate,
+        });
         c.draw_text(
             &format!("{mem_mb:.1} MB"),
             &c.font_mono,
-            rect(120.0, h - 30.0, NAV_WIDTH - 18.0, h - 12.0),
+            rect(142.0, h - 30.0, NAV_WIDTH - 18.0, h - 12.0),
             pal.text_muted,
             ALIGN_RIGHT,
             VALIGN_CENTER,
@@ -1734,7 +1797,18 @@ impl SettingsState {
                 );
             }
             NavTab::Features => {
-                draw_tab_features(c, &pal, &cfg, cx, cy, cw, hover, &mut zones);
+                draw_tab_features(
+                    c,
+                    &pal,
+                    &cfg,
+                    cx,
+                    cy,
+                    cw,
+                    update_checking,
+                    update_result.as_ref(),
+                    hover,
+                    &mut zones,
+                );
             }
             NavTab::Hotkeys => {
                 draw_tab_hotkeys(c, &pal, &cfg, cx, cy, cw, rec_hk, hover, &mut zones);
@@ -1876,6 +1950,8 @@ pub fn open_or_focus(
             history_filter: HistoryFilter::All,
             thumb_cache: HashMap::new(),
             recording_hotkey: None,
+            update_checking: false,
+            update_result: None,
             edit_font: HFONT::default(),
             edit_bg_brush: HBRUSH::default(),
             edit_bg_is_dark: false,
@@ -2147,6 +2223,32 @@ unsafe extern "system" fn settings_wnd_proc(
                         state.turns.remove(0);
                     }
                     state.status_hint = Some("翻译完成，点击右侧复制图标可写入剪切板".to_string());
+                    state.invalidate();
+                }
+                LRESULT(0)
+            }
+            WM_APP_UPDATE_CHECK_DONE => {
+                if wparam.0 != 0 {
+                    let res = *Box::from_raw(wparam.0 as *mut Result<ReleaseInfo, String>);
+                    state.update_checking = false;
+                    match &res {
+                        Ok(info) if info.has_update => {
+                            state.status_hint = Some(format!(
+                                "发现新版本 v{}，可点击「前往下载」在浏览器中更新",
+                                info.latest_version
+                            ));
+                        }
+                        Ok(info) => {
+                            state.status_hint = Some(format!(
+                                "当前 v{} 已是最新版本",
+                                info.current_version
+                            ));
+                        }
+                        Err(e) => {
+                            state.status_hint = Some(format!("检查更新失败：{e}"));
+                        }
+                    }
+                    state.update_result = Some(res);
                     state.invalidate();
                 }
                 LRESULT(0)
@@ -3116,6 +3218,7 @@ fn draw_tab_eyecare(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_tab_features(
     c: &D2dCanvas,
     pal: &Palette,
@@ -3123,6 +3226,8 @@ fn draw_tab_features(
     x: f32,
     y: f32,
     w: f32,
+    update_checking: bool,
+    update_result: Option<&Result<ReleaseInfo, String>>,
     hover: Option<HitAction>,
     zones: &mut Vec<HitZone>,
 ) {
@@ -3217,6 +3322,132 @@ fn draw_tab_features(
     c.draw_switch(sw6b, cfg.portable_mode, pal.sage, pal);
     zones.push(HitZone { rect: sw6a, action: HitAction::ToggleLaunchAtStartup });
     zones.push(HitZone { rect: sw6b, action: HitAction::TogglePortableMode });
+
+    // 卡片 2：软件版本与在线检查更新（展示 Release Notes + 一键跳转浏览器下载）
+    let u_y = y + 382.0;
+    let u_h = 146.0;
+    let u_card = rect(x, u_y, x + w, u_y + u_h);
+    draw_card(c, pal, u_card, 12.0);
+
+    c.draw_text(
+        &format!("软件版本与更新 · v{}", updater::CURRENT_VERSION),
+        &c.font_body_medium,
+        rect(x + 16.0, u_y + 12.0, x + 290.0, u_y + 32.0),
+        pal.text_primary,
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+
+    // 状态摘要与更新说明
+    let (status_txt, status_col, notes_txt, has_update) = if update_checking {
+        (
+            "正在连接 GitHub Releases...".to_string(),
+            pal.accent,
+            "正在获取最新版本与更新说明，请稍候...".to_string(),
+            false,
+        )
+    } else {
+        match update_result {
+            None => (
+                "点击右侧按钮检查 GitHub 最新版本".to_string(),
+                pal.text_muted,
+                "支持查看最新 Release 更新说明，并一键跳转浏览器下载便携版安装包。".to_string(),
+                false,
+            ),
+            Some(Ok(info)) if info.has_update => {
+                let date_part = if info.published_date.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", info.published_date)
+                };
+                (
+                    format!("发现新版本 v{}{}", info.latest_version, date_part),
+                    pal.accent,
+                    info.notes.clone(),
+                    true,
+                )
+            }
+            Some(Ok(info)) => {
+                let date_part = if info.published_date.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", info.published_date)
+                };
+                (
+                    format!("已是最新版本 (v{}{})", info.latest_version, date_part),
+                    pal.sage,
+                    info.notes.clone(),
+                    false,
+                )
+            }
+            Some(Err(err)) => (
+                format!("检查失败：{err}"),
+                rgb(0xDC2626),
+                "若当前网络无法直连 GitHub，可直接点击「前往下载」在浏览器中打开 Releases 页面。".to_string(),
+                false,
+            ),
+        }
+    };
+
+    c.draw_text(
+        &status_txt,
+        &c.font_small,
+        rect(x + 16.0, u_y + 32.0, x + w - 220.0, u_y + 50.0),
+        status_col,
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+
+    // 右上角两个操作按钮：前往下载 + 检查更新
+    let dl_btn = rect(x + w - 104.0, u_y + 14.0, x + w - 16.0, u_y + 44.0);
+    let dl_hover = hover == Some(HitAction::OpenUpdateDownload);
+    if has_update {
+        c.fill_rounded_rect(
+            dl_btn,
+            8.0,
+            if dl_hover { pal.accent_hover } else { pal.accent },
+        );
+        c.draw_text(
+            "前往下载",
+            &c.font_small,
+            dl_btn,
+            rgb(0xFFFFFF),
+            ALIGN_CENTER,
+            VALIGN_CENTER,
+        );
+    } else {
+        draw_outline_btn(c, pal, dl_btn, "前往下载", dl_hover, false);
+    }
+    zones.push(HitZone {
+        rect: dl_btn,
+        action: HitAction::OpenUpdateDownload,
+    });
+
+    let chk_btn = rect(dl_btn.left - 96.0, u_y + 14.0, dl_btn.left - 8.0, u_y + 44.0);
+    let chk_hover = hover == Some(HitAction::CheckForUpdate);
+    let chk_lbl = if update_checking { "检查中..." } else { "检查更新" };
+    draw_outline_btn(c, pal, chk_btn, chk_lbl, chk_hover && !update_checking, false);
+    zones.push(HitZone {
+        rect: chk_btn,
+        action: HitAction::CheckForUpdate,
+    });
+
+    // 下方更新说明展示盒
+    let notes_box = rect(x + 16.0, u_y + 56.0, x + w - 16.0, u_y + u_h - 14.0);
+    c.fill_rounded_rect(notes_box, 8.0, pal.segment_track);
+    c.draw_text(
+        &notes_txt,
+        &c.font_small,
+        rect(
+            notes_box.left + 12.0,
+            notes_box.top + 8.0,
+            notes_box.right - 12.0,
+            notes_box.bottom - 8.0,
+        ),
+        pal.text_secondary,
+        ALIGN_LEFT,
+        VALIGN_TOP,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

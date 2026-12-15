@@ -4,3 +4,4 @@ pub mod hotkey;
 pub mod lifecycle;
 pub mod theme;
 pub mod tray;
+pub mod updater;

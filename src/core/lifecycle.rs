@@ -58,6 +58,8 @@ pub const WM_APP_PIN_ACTION: u32 = WM_APP + 42;
 pub const WM_APP_OCR_CLOSED: u32 = WM_APP + 50;
 pub const WM_APP_OCR_COPY_TEXT: u32 = WM_APP + 51;
 pub const WM_APP_OCR_READY: u32 = WM_APP + 52;
+/// 自定义消息：后台检查更新完成
+pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 60;
 /// 自定义消息：任意文本框输入即译（Alt+T 或连按 3 次空格）
 pub const WM_APP_INPUT_TRANSLATE: u32 = WM_APP + 53;
 /// 自定义消息：控制面板「快捷翻译」页面内异步翻译结果回传
