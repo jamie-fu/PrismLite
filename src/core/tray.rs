@@ -30,6 +30,7 @@ pub const CMD_CLIPBOARD: u32 = 1005;
 pub const CMD_TRANSLATE: u32 = 1006;
 pub const CMD_TOGGLE_BLUELIGHT: u32 = 1007;
 pub const CMD_TOGGLE_EYECARE_PAUSE: u32 = 1008;
+pub const CMD_CHECK_UPDATE: u32 = 1009;
 pub const CMD_EXIT: u32 = 1099;
 
 pub struct TrayIcon {
@@ -190,6 +191,12 @@ impl TrayIcon {
             );
 
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                hmenu,
+                MF_STRING,
+                CMD_CHECK_UPDATE as usize,
+                concat!("检查更新 (v", env!("CARGO_PKG_VERSION"), ")"),
+            );
             append_item(hmenu, MF_STRING, CMD_EXIT as usize, "退出 棱光 PrismLite");
 
             let mut pt = POINT::default();

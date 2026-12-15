@@ -25,8 +25,8 @@ use crate::core::lifecycle::{
     init_dpi_awareness, trim_working_set,
 };
 use crate::core::tray::{
-    CMD_CLIPBOARD, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RECORD, CMD_SCREENSHOT, CMD_SEARCH,
-    CMD_TOGGLE_BLUELIGHT, CMD_TOGGLE_EYECARE_PAUSE, CMD_TRANSLATE, TrayIcon,
+    CMD_CHECK_UPDATE, CMD_CLIPBOARD, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RECORD, CMD_SCREENSHOT,
+    CMD_SEARCH, CMD_TOGGLE_BLUELIGHT, CMD_TOGGLE_EYECARE_PAUSE, CMD_TRANSLATE, TrayIcon,
 };
 use crate::gfx::wic;
 use windows::Win32::Foundation::POINT;
@@ -501,6 +501,7 @@ impl HostState {
     fn handle_tray_command(&mut self, cmd: u32) {
         match cmd {
             CMD_OPEN_SETTINGS => self.open_settings(None),
+            CMD_CHECK_UPDATE => self.open_settings(Some(NavTab::Features)),
             CMD_SCREENSHOT => self.dispatch_action(HotkeyAction::Screenshot),
             CMD_RECORD => self.dispatch_action(HotkeyAction::Record),
             CMD_SEARCH => self.dispatch_action(HotkeyAction::Search),

@@ -68,7 +68,7 @@ const SETTINGS_CLASS_NAME: PCWSTR = w!("SnowAirLite_SettingsWnd_v4");
 const NAV_WIDTH: f32 = 220.0;
 const HEADER_H: f32 = 52.0;
 const DEFAULT_W_DIP: f32 = 920.0;
-const DEFAULT_H_DIP: f32 = 620.0;
+const DEFAULT_H_DIP: f32 = 648.0;
 
 const EDIT_ID_TRANSLATE: usize = 301;
 const EDIT_ID_SEARCH: usize = 302;
@@ -3231,23 +3231,23 @@ fn draw_tab_features(
     hover: Option<HitAction>,
     zones: &mut Vec<HitZone>,
 ) {
-    let card = rect(x, y, x + w, y + 368.0);
+    let card = rect(x, y, x + w, y + 306.0);
     draw_card(c, pal, card, 12.0);
 
-    // 行 1：剪切板保留条数 (68 DIP)
-    c.draw_text("剪切板保留条数", &c.font_body_medium, rect(x + 16.0, y + 12.0, x + 240.0, y + 30.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    c.draw_text("按住 Ctrl 连按 V 切换最近记录，置顶记录不会被挤掉", &c.font_small, rect(x + 16.0, y + 32.0, x + w - 310.0, y + 52.0), pal.text_muted, ALIGN_LEFT, VALIGN_CENTER);
+    // 行 1：剪切板保留条数 (58 DIP)
+    c.draw_text("剪切板保留条数", &c.font_body_medium, rect(x + 16.0, y + 8.0, x + 240.0, y + 26.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("按住 Ctrl 连按 V 切换最近记录，置顶记录不会被挤掉", &c.font_small, rect(x + 16.0, y + 28.0, x + w - 310.0, y + 46.0), pal.text_muted, ALIGN_LEFT, VALIGN_CENTER);
 
-    let plus_r = rect(x + w - 40.0, y + 19.0, x + w - 16.0, y + 47.0);
-    let val_r = rect(plus_r.left - 36.0, y + 19.0, plus_r.left - 2.0, y + 47.0);
-    let minus_r = rect(val_r.left - 26.0, y + 19.0, val_r.left - 2.0, y + 47.0);
+    let plus_r = rect(x + w - 40.0, y + 15.0, x + w - 16.0, y + 43.0);
+    let val_r = rect(plus_r.left - 36.0, y + 15.0, plus_r.left - 2.0, y + 43.0);
+    let minus_r = rect(val_r.left - 26.0, y + 15.0, val_r.left - 2.0, y + 43.0);
     draw_outline_btn(c, pal, minus_r, "-", hover == Some(HitAction::AdjustClipboardCapacity(-1)), true);
     c.draw_text(&cfg.clipboard_capacity.to_string(), &c.font_mono, val_r, pal.text_primary, ALIGN_CENTER, VALIGN_CENTER);
     draw_outline_btn(c, pal, plus_r, "+", hover == Some(HitAction::AdjustClipboardCapacity(1)), true);
     zones.push(HitZone { rect: minus_r, action: HitAction::AdjustClipboardCapacity(-1) });
     zones.push(HitZone { rect: plus_r, action: HitAction::AdjustClipboardCapacity(1) });
 
-    let seg = rect(minus_r.left - 196.0, y + 19.0, minus_r.left - 10.0, y + 47.0);
+    let seg = rect(minus_r.left - 196.0, y + 15.0, minus_r.left - 10.0, y + 43.0);
     c.fill_rounded_rect(seg, 8.0, pal.segment_track);
     let presets = [5u32, 10, 15, 20];
     let pw = (seg.right - seg.left - 6.0) / 4.0;
@@ -3260,12 +3260,12 @@ fn draw_tab_features(
         zones.push(HitZone { rect: r, action: HitAction::SetClipboardCapacityPreset(p) });
     }
 
-    // 行 2：录屏保存格式 (64 DIP)
-    let r2 = y + 68.0;
+    // 行 2：录屏保存格式 (54 DIP)
+    let r2 = y + 58.0;
     c.draw_line(x + 16.0, r2, x + w - 16.0, r2, 1.0, pal.divider);
-    c.draw_text("录屏保存格式", &c.font_body_medium, rect(x + 16.0, r2 + 12.0, x + 220.0, r2 + 30.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    c.draw_text("MP4 适合高清录制，GIF 适合聊天直接发送", &c.font_small, rect(x + 16.0, r2 + 32.0, x + 360.0, r2 + 50.0), pal.text_muted, ALIGN_LEFT, VALIGN_CENTER);
-    let fmt_seg = rect(x + w - 124.0, r2 + 18.0, x + w - 16.0, r2 + 46.0);
+    c.draw_text("录屏保存格式", &c.font_body_medium, rect(x + 16.0, r2 + 8.0, x + 220.0, r2 + 26.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("MP4 适合高清录制，GIF 适合聊天直接发送", &c.font_small, rect(x + 16.0, r2 + 27.0, x + 360.0, r2 + 45.0), pal.text_muted, ALIGN_LEFT, VALIGN_CENTER);
+    let fmt_seg = rect(x + w - 124.0, r2 + 13.0, x + w - 16.0, r2 + 41.0);
     c.fill_rounded_rect(fmt_seg, 8.0, pal.segment_track);
     let mp4_r = rect(fmt_seg.left + 3.0, fmt_seg.top + 3.0, fmt_seg.left + 53.0, fmt_seg.bottom - 3.0);
     let gif_r = rect(fmt_seg.left + 55.0, fmt_seg.top + 3.0, fmt_seg.right - 3.0, fmt_seg.bottom - 3.0);
@@ -3276,56 +3276,56 @@ fn draw_tab_features(
     zones.push(HitZone { rect: mp4_r, action: HitAction::SetRecordFormatMp4 });
     zones.push(HitZone { rect: gif_r, action: HitAction::SetRecordFormatGif });
 
-    // 行 3：双击选区直接复制 (58 DIP)
-    let r3 = r2 + 64.0;
+    // 行 3：双击选区直接复制 (48 DIP)
+    let r3 = r2 + 54.0;
     c.draw_line(x + 16.0, r3, x + w - 16.0, r3, 1.0, pal.divider);
-    c.draw_text("截图后双击选区直接复制并退出", &c.font_body, rect(x + 16.0, r3, x + 380.0, r3 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sw3 = rect(x + w - 54.0, r3 + 18.0, x + w - 16.0, r3 + 40.0);
+    c.draw_text("截图后双击选区直接复制并退出", &c.font_body, rect(x + 16.0, r3, x + 380.0, r3 + 48.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sw3 = rect(x + w - 54.0, r3 + 13.0, x + w - 16.0, r3 + 35.0);
     c.draw_switch(sw3, cfg.features.double_click_copy, pal.sage, pal);
     zones.push(HitZone { rect: sw3, action: HitAction::ToggleDoubleClickCopy });
 
-    // 行 4：录屏辅助（每个开关紧贴清晰短标签，绝不盲猜）
-    let r4 = r3 + 58.0;
+    // 行 4：录屏辅助 (48 DIP)
+    let r4 = r3 + 48.0;
     c.draw_line(x + 16.0, r4, x + w - 16.0, r4, 1.0, pal.divider);
-    c.draw_text("录屏辅助", &c.font_body, rect(x + 16.0, r4, x + 160.0, r4 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sw4b = rect(x + w - 54.0, r4 + 18.0, x + w - 16.0, r4 + 40.0);
-    c.draw_text("点击波纹", &c.font_small, rect(sw4b.left - 66.0, r4, sw4b.left - 8.0, r4 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
-    let sw4a = rect(sw4b.left - 118.0, r4 + 18.0, sw4b.left - 80.0, r4 + 40.0);
-    c.draw_text("录制电脑声音", &c.font_small, rect(sw4a.left - 96.0, r4, sw4a.left - 8.0, r4 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    c.draw_text("录屏辅助", &c.font_body, rect(x + 16.0, r4, x + 160.0, r4 + 48.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sw4b = rect(x + w - 54.0, r4 + 13.0, x + w - 16.0, r4 + 35.0);
+    c.draw_text("点击波纹", &c.font_small, rect(sw4b.left - 66.0, r4, sw4b.left - 8.0, r4 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    let sw4a = rect(sw4b.left - 118.0, r4 + 13.0, sw4b.left - 80.0, r4 + 35.0);
+    c.draw_text("录制电脑声音", &c.font_small, rect(sw4a.left - 96.0, r4, sw4a.left - 8.0, r4 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     c.draw_switch(sw4a, cfg.features.record_system_audio, pal.sage, pal);
     c.draw_switch(sw4b, cfg.features.record_ripple, pal.sage, pal);
     zones.push(HitZone { rect: sw4a, action: HitAction::ToggleRecordSystemAudio });
     zones.push(HitZone { rect: sw4b, action: HitAction::ToggleRecordRipple });
 
-    // 行 5：快捷手势（明确区分两个开关）
-    let r5 = r4 + 58.0;
+    // 行 5：快捷手势 (48 DIP)
+    let r5 = r4 + 48.0;
     c.draw_line(x + 16.0, r5, x + w - 16.0, r5, 1.0, pal.divider);
-    c.draw_text("快捷手势", &c.font_body, rect(x + 16.0, r5, x + 150.0, r5 + 58.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sw5b = rect(x + w - 54.0, r5 + 18.0, x + w - 16.0, r5 + 40.0);
-    c.draw_text("连按3次空格翻译", &c.font_small, rect(sw5b.left - 112.0, r5, sw5b.left - 8.0, r5 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
-    let sw5a = rect(sw5b.left - 164.0, r5 + 18.0, sw5b.left - 126.0, r5 + 40.0);
-    c.draw_text("Ctrl+V 连按换条", &c.font_small, rect(sw5a.left - 118.0, r5, sw5a.left - 8.0, r5 + 58.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    c.draw_text("快捷手势", &c.font_body, rect(x + 16.0, r5, x + 150.0, r5 + 48.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sw5b = rect(x + w - 54.0, r5 + 13.0, x + w - 16.0, r5 + 35.0);
+    c.draw_text("连按3次空格翻译", &c.font_small, rect(sw5b.left - 112.0, r5, sw5b.left - 8.0, r5 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    let sw5a = rect(sw5b.left - 164.0, r5 + 13.0, sw5b.left - 126.0, r5 + 35.0);
+    c.draw_text("Ctrl+V 连按换条", &c.font_small, rect(sw5a.left - 118.0, r5, sw5a.left - 8.0, r5 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     c.draw_switch(sw5a, cfg.features.ctrl_v_cycle_enabled, pal.sage, pal);
     c.draw_switch(sw5b, cfg.input_translate.triple_space_trigger, pal.sage, pal);
     zones.push(HitZone { rect: sw5a, action: HitAction::ToggleCtrlVCycle });
     zones.push(HitZone { rect: sw5b, action: HitAction::ToggleTripleSpaceTranslate });
 
-    // 行 6：启动与便携（明确区分两个开关）
-    let r6 = r5 + 58.0;
+    // 行 6：启动与便携 (50 DIP)
+    let r6 = r5 + 48.0;
     c.draw_line(x + 16.0, r6, x + w - 16.0, r6, 1.0, pal.divider);
-    c.draw_text("启动与存储", &c.font_body, rect(x + 16.0, r6, x + 150.0, r6 + 62.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sw6b = rect(x + w - 54.0, r6 + 20.0, x + w - 16.0, r6 + 42.0);
-    c.draw_text("单目录便携", &c.font_small, rect(sw6b.left - 80.0, r6, sw6b.left - 8.0, r6 + 62.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
-    let sw6a = rect(sw6b.left - 132.0, r6 + 20.0, sw6b.left - 94.0, r6 + 42.0);
-    c.draw_text("开机静默自启", &c.font_small, rect(sw6a.left - 96.0, r6, sw6a.left - 8.0, r6 + 62.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    c.draw_text("启动与存储", &c.font_body, rect(x + 16.0, r6, x + 150.0, r6 + 50.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sw6b = rect(x + w - 54.0, r6 + 14.0, x + w - 16.0, r6 + 36.0);
+    c.draw_text("单目录便携", &c.font_small, rect(sw6b.left - 80.0, r6, sw6b.left - 8.0, r6 + 50.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
+    let sw6a = rect(sw6b.left - 132.0, r6 + 14.0, sw6b.left - 94.0, r6 + 36.0);
+    c.draw_text("开机静默自启", &c.font_small, rect(sw6a.left - 96.0, r6, sw6a.left - 8.0, r6 + 50.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     c.draw_switch(sw6a, cfg.launch_at_startup, pal.sage, pal);
     c.draw_switch(sw6b, cfg.portable_mode, pal.sage, pal);
     zones.push(HitZone { rect: sw6a, action: HitAction::ToggleLaunchAtStartup });
     zones.push(HitZone { rect: sw6b, action: HitAction::TogglePortableMode });
 
     // 卡片 2：软件版本与在线检查更新（展示 Release Notes + 一键跳转浏览器下载）
-    let u_y = y + 382.0;
-    let u_h = 146.0;
+    let u_y = y + 318.0;
+    let u_h = 150.0;
     let u_card = rect(x, u_y, x + w, u_y + u_h);
     draw_card(c, pal, u_card, 12.0);
 
