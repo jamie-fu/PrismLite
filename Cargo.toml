@@ -1,6 +1,6 @@
 [package]
 name = "snowair-lite"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "极低内存纯 Windows 原生 Rust 效率工具箱（截图/录屏/5条剪切板/护眼/极速找文件/离线OCR与译文）"
 build = "build.rs"
