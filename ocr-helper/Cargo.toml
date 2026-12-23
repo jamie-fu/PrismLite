@@ -1,0 +1,15 @@
+[package]
+name = "prism-ocr"
+version = "0.1.0"
+edition = "2021"
+description = "PrismLite 可选高精度离线 OCR 助手（纯 Rust PP-OCRv6，零 C++/DLL）"
+
+[dependencies]
+pure-onnx-ocr = "0.3.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+miniserde = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

@@ -1,6 +1,6 @@
 [package]
 name = "snowair-lite"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "极低内存纯 Windows 原生 Rust 效率工具箱（截图/录屏/5条剪切板/护眼/离线OCR与译文）"
 build = "build.rs"
@@ -55,7 +55,7 @@ windows = { version = "0.60", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# 极简低体积辅助库（无 FFmpeg / OpenCV / serde_json 膨胀）
+# 极简低体积辅助库（无 FFmpeg / OpenCV / serde_json 膨胀；高精度离线 OCR 拆为独立可选 ocr-helper 插件）
 miniserde = "0.1"
 gif = "0.13"
 rqrr = { version = "0.9", default-features = false }

@@ -1,5 +1,8 @@
 /target
 /dist
+/models
+/ocr-helper/target
+/ocr-helper/Cargo.lock
 Cargo.lock
 config.json
 .cache/
