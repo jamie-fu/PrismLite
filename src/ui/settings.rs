@@ -14,7 +14,9 @@ use crate::core::lifecycle::{
     WM_APP_PREVIEW_EYECARE, WM_APP_SETTINGS_CLOSED, WM_APP_SUSPEND_HOTKEYS, WM_APP_TRIGGER_ACTION,
     WM_APP_UPDATE_CHECK_DONE, current_working_set_mb, load_app_icon,
 };
-use crate::core::theme::{Palette, apply_window_chrome, resolve_palette, rgb, rgba};
+use crate::core::theme::{
+    Palette, accent_colors, apply_window_chrome, resolve_palette, rgb, rgba, set_active_accent,
+};
 use crate::core::updater::{self, ReleaseInfo};
 use crate::gfx::d2d::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, D2dCanvas, VALIGN_CENTER, VALIGN_TOP,
@@ -154,6 +156,8 @@ enum HitAction {
     OpenSaveDir,
     ClearAllHistory,
     // 屏幕护眼页
+    ToggleEyeCarePause,
+    ToggleEyeCarePreviewMenu,
     ToggleSunsetDemo,
     PreviewEyeCareCard,
     PreviewEyeCareMask,
@@ -192,6 +196,7 @@ enum HitAction {
     SetThemeDark,
     SetThemeSystem,
     SetThemeWarmEye,
+    SetAccentTheme(u8),
     ToggleToolbarTool(usize),
     SetToolbarSize(u8),
     SetToolbarAlign(u8),
@@ -242,6 +247,7 @@ struct SettingsState {
     hit_zones: Vec<HitZone>,
     slider_rect: Option<D2D_RECT_F>,
     dragging_slider: bool,
+    eyecare_preview_open: bool,
     mem_mb: f64,
     status_hint: Option<String>,
     window_icon: Option<HICON>,
@@ -677,6 +683,9 @@ impl SettingsState {
     }
 
     fn handle_click(&mut self, action: HitAction) {
+        if !matches!(action, HitAction::ToggleEyeCarePreviewMenu) && self.eyecare_preview_open {
+            self.eyecare_preview_open = false;
+        }
         if !matches!(action, HitAction::StartRecordHotkey(_)) && self.recording_hotkey.is_some() {
             self.recording_hotkey = None;
             self.suspend_global_hotkeys(false);
@@ -877,6 +886,18 @@ impl SettingsState {
                 self.invalidate();
             }
             // === 屏幕护眼页 ===
+            HitAction::ToggleEyeCarePause => unsafe {
+                let _ = PostMessageW(
+                    Some(self.host_hwnd),
+                    WM_APP_PREVIEW_EYECARE,
+                    WPARAM(4),
+                    LPARAM(0),
+                );
+            },
+            HitAction::ToggleEyeCarePreviewMenu => {
+                self.eyecare_preview_open = !self.eyecare_preview_open;
+                self.invalidate();
+            }
             HitAction::ToggleSunsetDemo => unsafe {
                 let _ = PostMessageW(
                     Some(self.host_hwnd),
@@ -1140,8 +1161,10 @@ impl SettingsState {
                 {
                     let mut cfg = self.shared.config.borrow_mut();
                     cfg.theme = "system".to_string();
+                    cfg.accent_theme = "ink".to_string();
                     cfg.toolbar = Default::default();
                 }
+                set_active_accent("ink");
                 self.save_and_notify("外观主题与截图工具栏已恢复默认");
             }
             HitAction::SetThemeLight => {
@@ -1175,6 +1198,17 @@ impl SettingsState {
                     cfg.eye_care.color_temp_k = 4200;
                 }
                 self.save_and_notify("已开启暖光护眼模式 (4200K · 硬件防蓝光)");
+            }
+            HitAction::SetAccentTheme(code) => {
+                let (key, label) = match code {
+                    1 => ("teal", "青釉松石（护眼）"),
+                    2 => ("indigo", "烟靛灰紫（独特）"),
+                    3 => ("blue", "经典钴蓝"),
+                    _ => ("ink", "石墨曜黑（推荐）"),
+                };
+                self.shared.config.borrow_mut().accent_theme = key.to_string();
+                set_active_accent(key);
+                self.save_and_notify(format!("全局主题配色已切换为{label}"));
             }
             HitAction::ToggleToolbarTool(idx) => {
                 if let Some(&(id, label)) = TOOLBAR_CUSTOM_ITEMS.get(idx) {
@@ -1217,7 +1251,7 @@ impl SettingsState {
                 let s = if st == 1 { "prism" } else { "wechat" };
                 self.shared.config.borrow_mut().toolbar.style = s.to_string();
                 self.save_and_notify(if st == 1 {
-                    "截图选框已切换为棱光科技蓝"
+                    "截图选框已切换为跟随主题配色"
                 } else {
                     "截图选框已切换为微信经典翠绿"
                 });
@@ -1231,7 +1265,8 @@ impl SettingsState {
         let cfg = self.shared.config.borrow().clone();
         let active_tab = self.active_tab;
         let hover = self.hover_action;
-        let mem_mb = self.mem_mb;
+        let _mem_mb = self.mem_mb;
+        let eyecare_preview_open = self.eyecare_preview_open;
         let status_hint = self.status_hint.clone();
         let eye_rem = self.shared.eye_remaining_sec.get();
         let eye_paused = self.shared.eye_paused.get();
@@ -1278,14 +1313,18 @@ impl SettingsState {
         c.fill_rect(rect(0.0, 0.0, NAV_WIDTH, h), pal.rail_bg);
 
         if is_warm_aura {
+            let mut aura_start = pal.accent;
+            aura_start.a = if pal.is_dark { 0.08 } else { 0.045 };
+            let mut aura_end = pal.accent;
+            aura_end.a = 0.0;
             c.fill_radial_aura(
                 rect(0.0, 0.0, w, 100.0),
                 w * 0.24,
                 0.0,
                 w * 0.44,
                 96.0,
-                rgba(0xD97706, if pal.is_dark { 0.14 } else { 0.09 }),
-                rgba(0xD97706, 0.0),
+                aura_start,
+                aura_end,
             );
         }
         c.draw_line(NAV_WIDTH, 0.0, NAV_WIDTH, h, 1.0, pal.rail_border);
@@ -1315,15 +1354,15 @@ impl SettingsState {
             VALIGN_CENTER,
         );
 
-        // 一键快捷双栏胶囊（截图 / 录屏）
-        let duo_bg = rect(16.0, 62.0, NAV_WIDTH - 16.0, 106.0);
+        // 一键快捷双栏胶囊（截图 / 录屏，独立单行不换行热键角标，超长组合键自动省略绝不裁切）
+        let duo_bg = rect(16.0, 62.0, NAV_WIDTH - 16.0, 120.0);
         c.fill_rounded_rect(duo_bg, 12.0, pal.segment_track);
         let duo_w = (duo_bg.right - duo_bg.left - 10.0) / 2.0;
         let duos = [
-            ("截图", HotkeyAction::Screenshot),
-            ("录屏", HotkeyAction::Record),
+            ("截图", cfg.hotkeys.screenshot.as_str(), HotkeyAction::Screenshot),
+            ("录屏", cfg.hotkeys.record.as_str(), HotkeyAction::Record),
         ];
-        for (i, (lbl, act)) in duos.iter().enumerate() {
+        for (i, (lbl, hk, act)) in duos.iter().enumerate() {
             let bx = duo_bg.left + 4.0 + i as f32 * (duo_w + 2.0);
             let br = rect(bx, duo_bg.top + 4.0, bx + duo_w, duo_bg.bottom - 4.0);
             let is_h = hover == Some(HitAction::TriggerAction(*act));
@@ -1336,8 +1375,16 @@ impl SettingsState {
             c.draw_text(
                 lbl,
                 &c.font_small,
-                rect(br.left, br.top + 18.0, br.right, br.bottom - 1.0),
+                rect(br.left + 2.0, br.top + 19.0, br.right - 2.0, br.top + 35.0),
                 col,
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+            c.draw_text(
+                hk,
+                &c.font_badge,
+                rect(br.left + 4.0, br.top + 34.0, br.right - 4.0, br.bottom - 2.0),
+                pal.text_muted,
                 ALIGN_CENTER,
                 VALIGN_CENTER,
             );
@@ -1348,7 +1395,7 @@ impl SettingsState {
         }
 
         // 两组六项导航
-        let mut ny = 122.0;
+        let mut ny = 136.0;
         let groups: [(&str, &[NavTab]); 2] = [
             ("常用工具", &NavTab::TOOLS_GROUP),
             ("偏好设置", &NavTab::PREFS_GROUP),
@@ -1405,19 +1452,19 @@ impl SettingsState {
             ny += 12.0;
         }
 
-        // 左下角版本与实时工作集（点击版本号可跳转并检查更新）
+        // 左下角版本与检查更新（实时内存移至托盘菜单展示，避免与闲时 2–5 MB 说明产生误解）
         let has_new_ver = matches!(&update_result, Some(Ok(info)) if info.has_update);
-        let ver_r = rect(16.0, h - 32.0, 142.0, h - 10.0);
+        let ver_r = rect(16.0, h - 32.0, NAV_WIDTH - 16.0, h - 10.0);
         let ver_hover = hover == Some(HitAction::CheckForUpdate);
         let ver_label = if has_new_ver {
-            format!("v{} · 有新版", updater::CURRENT_VERSION)
+            format!("v{} · 有新版本", updater::CURRENT_VERSION)
         } else {
             format!("v{} · 检查更新", updater::CURRENT_VERSION)
         };
         c.draw_text(
             &ver_label,
             &c.font_mono,
-            rect(20.0, h - 30.0, 142.0, h - 12.0),
+            rect(20.0, h - 30.0, NAV_WIDTH - 18.0, h - 12.0),
             if has_new_ver || ver_hover {
                 pal.accent
             } else {
@@ -1430,14 +1477,6 @@ impl SettingsState {
             rect: ver_r,
             action: HitAction::CheckForUpdate,
         });
-        c.draw_text(
-            &format!("{mem_mb:.1} MB"),
-            &c.font_mono,
-            rect(142.0, h - 30.0, NAV_WIDTH - 18.0, h - 12.0),
-            pal.text_muted,
-            ALIGN_RIGHT,
-            VALIGN_CENTER,
-        );
 
         // ============================================================
         // 2. 右侧统一标题栏 + 上下文快捷操作
@@ -1455,82 +1494,58 @@ impl SettingsState {
 
         match active_tab {
             NavTab::EyeCare => {
-                // 右侧：20s远眺遮罩 | 预告小卡 | 体验日落提醒 | 剩余 MM:SS
-                let mut right_x = w - 24.0;
-                let mask_r = rect(right_x - 94.0, 12.0, right_x, 40.0);
-                c.fill_rounded_rect(mask_r, 8.0, pal.sage);
-                c.draw_text(
-                    "20s 远眺遮罩",
-                    &c.font_small,
-                    mask_r,
-                    rgb(0xFFFFFF),
-                    ALIGN_CENTER,
-                    VALIGN_CENTER,
-                );
-                zones.push(HitZone {
-                    rect: mask_r,
-                    action: HitAction::PreviewEyeCareMask,
-                });
-                right_x -= 102.0;
-
-                let card_r = rect(right_x - 72.0, 12.0, right_x, 40.0);
-                draw_outline_btn(
-                    c,
-                    &pal,
-                    card_r,
-                    "预告小卡",
-                    hover == Some(HitAction::PreviewEyeCareCard),
-                    false,
-                );
-                zones.push(HitZone {
-                    rect: card_r,
-                    action: HitAction::PreviewEyeCareCard,
-                });
-                right_x -= 80.0;
-
-                let sun_r = rect(right_x - 102.0, 12.0, right_x, 40.0);
-                if sunset_demo {
-                    c.fill_rounded_rect(sun_r, 8.0, pal.amber_soft_bg);
-                    c.stroke_rounded_rect(sun_r, 8.0, 1.0, pal.amber);
-                    c.draw_text(
-                        "日落变暖中...",
-                        &c.font_small,
-                        sun_r,
-                        pal.amber,
-                        ALIGN_CENTER,
-                        VALIGN_CENTER,
-                    );
-                } else {
-                    draw_outline_btn(
-                        c,
-                        &pal,
-                        sun_r,
-                        "体验日落提醒",
-                        hover == Some(HitAction::ToggleSunsetDemo),
-                        false,
-                    );
-                }
-                zones.push(HitZone {
-                    rect: sun_r,
-                    action: HitAction::ToggleSunsetDemo,
-                });
-                right_x -= 110.0;
-
+                // 标题栏做减法：左侧状态胶囊（点击可直接暂停/恢复）+ 右侧收口「预览效果 ▾」
                 let cd_txt = if !cfg.eye_care.enabled {
-                    "提醒关".to_string()
+                    "提醒已关闭".to_string()
                 } else if eye_paused {
-                    "已暂停".to_string()
+                    format!("已暂停 {:02}:{:02}", eye_rem / 60, eye_rem % 60)
                 } else {
                     format!("剩余 {:02}:{:02}", eye_rem / 60, eye_rem % 60)
                 };
+                let pill_r = rect(rx + 106.0, 14.0, rx + 206.0, 38.0);
+                let pill_h = hover == Some(HitAction::ToggleEyeCarePause);
+                c.fill_rounded_rect(
+                    pill_r,
+                    12.0,
+                    if pill_h { pal.segment_track } else { pal.accent_soft_bg },
+                );
                 c.draw_text(
                     &cd_txt,
                     &c.font_mono,
-                    rect(right_x - 96.0, 12.0, right_x, 40.0),
-                    pal.sage,
-                    ALIGN_RIGHT,
+                    pill_r,
+                    if eye_paused || !cfg.eye_care.enabled {
+                        pal.text_muted
+                    } else {
+                        pal.accent
+                    },
+                    ALIGN_CENTER,
                     VALIGN_CENTER,
                 );
+                if cfg.eye_care.enabled {
+                    zones.push(HitZone {
+                        rect: pill_r,
+                        action: HitAction::ToggleEyeCarePause,
+                    });
+                }
+
+                let prev_btn_r = rect(w - 114.0, 12.0, w - 24.0, 40.0);
+                let prev_lbl = if eyecare_preview_open {
+                    "预览效果 ▴"
+                } else {
+                    "预览效果 ▾"
+                };
+                draw_outline_btn(
+                    c,
+                    &pal,
+                    prev_btn_r,
+                    prev_lbl,
+                    hover == Some(HitAction::ToggleEyeCarePreviewMenu) || eyecare_preview_open,
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: prev_btn_r,
+                    action: HitAction::ToggleEyeCarePreviewMenu,
+                });
             }
             NavTab::Hotkeys => {
                 let rst_r = rect(w - 100.0, 12.0, w - 24.0, 40.0);
@@ -1554,7 +1569,7 @@ impl SettingsState {
                     "预览工具栏",
                     &c.font_small,
                     prev_r,
-                    rgb(0xFFFFFF),
+                    pal.primary_btn_fg,
                     ALIGN_CENTER,
                     VALIGN_CENTER,
                 );
@@ -1658,10 +1673,55 @@ impl SettingsState {
             }
         }
 
+        // 顶层悬浮下拉：护眼页「预览效果 ▾」菜单（最后绘制，确保盖在卡片之上且优先命中）
+        if active_tab == NavTab::EyeCare && eyecare_preview_open {
+            let menu_w = 152.0;
+            let row_h = 34.0;
+            let menu_h = row_h * 3.0 + 10.0;
+            let mx = w - 24.0 - menu_w;
+            let my = 46.0;
+            let mbox = rect(mx, my, mx + menu_w, my + menu_h);
+            c.fill_rounded_rect(
+                rect(mbox.left, mbox.top + 2.0, mbox.right, mbox.bottom + 5.0),
+                11.0,
+                rgba(0x000000, if pal.is_dark { 0.34 } else { 0.12 }),
+            );
+            c.fill_rounded_rect(mbox, 10.0, pal.card_bg);
+            c.stroke_rounded_rect(mbox, 10.0, 1.0, pal.card_border);
+
+            let items = [
+                (
+                    if sunset_demo { "停止日落演示" } else { "体验日落提醒" },
+                    HitAction::ToggleSunsetDemo,
+                ),
+                ("弹出预告小卡", HitAction::PreviewEyeCareCard),
+                ("体验 20s 远眺遮罩", HitAction::PreviewEyeCareMask),
+            ];
+            for (i, (label, act)) in items.iter().enumerate() {
+                let ry = my + 5.0 + i as f32 * row_h;
+                let rr = rect(mx + 5.0, ry, mx + menu_w - 5.0, ry + row_h - 2.0);
+                if hover == Some(*act) {
+                    c.fill_rounded_rect(rr, 7.0, pal.control_bg);
+                }
+                c.draw_text(
+                    label,
+                    &c.font_small,
+                    rect(rr.left + 10.0, rr.top, rr.right - 8.0, rr.bottom),
+                    pal.text_primary,
+                    ALIGN_LEFT,
+                    VALIGN_CENTER,
+                );
+                zones.push(HitZone {
+                    rect: rr,
+                    action: *act,
+                });
+            }
+        }
+
         // 底部温和状态条
         let hint_text = status_hint
             .as_deref()
-            .unwrap_or("关闭窗口即彻底释放 Direct2D 图形内存，仅常驻系统托盘图标（2–5 MB）");
+            .unwrap_or("关闭窗口后驻留系统托盘（约 2–5 MB）");
         let hint_col = if status_hint.is_some() {
             pal.accent
         } else {
@@ -1768,6 +1828,7 @@ pub fn open_or_focus(
             hit_zones: Vec::new(),
             slider_rect: None,
             dragging_slider: false,
+            eyecare_preview_open: false,
             mem_mb: current_working_set_mb(),
             status_hint: None,
             window_icon: icon,
@@ -1800,7 +1861,7 @@ pub fn open_or_focus(
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             SETTINGS_CLASS_NAME,
-            w!("棱光 PrismLite · 极轻原生效率套件"),
+            w!("棱光 PrismLite"),
             style,
             if screen_w > 0 { x } else { CW_USEDEFAULT },
             if screen_h > 0 { y } else { CW_USEDEFAULT },
@@ -2117,6 +2178,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     .map(|z| z.action)
                 {
                     state.handle_click(act);
+                } else if state.eyecare_preview_open {
+                    state.eyecare_preview_open = false;
+                    state.invalidate();
                 }
                 LRESULT(0)
             }
@@ -2326,7 +2390,7 @@ fn draw_tab_translate(
         "↑",
         &c.font_body_medium,
         send_r,
-        if can_send { rgb(0xFFFFFF) } else { pal.text_muted },
+        if can_send { pal.primary_btn_fg } else { pal.text_muted },
         ALIGN_CENTER,
         VALIGN_CENTER,
     );
@@ -2599,26 +2663,46 @@ fn draw_tab_eyecare(
     hover: Option<HitAction>,
     zones: &mut Vec<HitZone>,
 ) -> Option<D2D_RECT_F> {
-    // 卡片 1：防蓝光暖色滤镜 + 连续色温滑块 + 预设 + 夜间自动开启
+    // 卡片 1：防蓝光暖色滤镜 + 连续色温滑块 + 预设 + 夜间自动开启（关闭态彻底降灰）
     let card1 = rect(x, y, x + w, y + 158.0);
     draw_card(c, pal, card1, 12.0);
+    let warm_on = cfg.eye_care.blue_light_enabled || sunset_offset > 0;
 
     let icon_bg = rect(x + 16.0, y + 16.0, x + 44.0, y + 44.0);
-    c.fill_rounded_rect(icon_bg, 8.0, pal.amber_soft_bg);
-    c.draw_text("☀", &c.font_body_medium, icon_bg, pal.amber, ALIGN_CENTER, VALIGN_CENTER);
+    c.fill_rounded_rect(
+        icon_bg,
+        8.0,
+        if warm_on { pal.accent_soft_bg } else { pal.control_bg },
+    );
+    c.draw_text(
+        "☀",
+        &c.font_body_medium,
+        icon_bg,
+        if warm_on { pal.accent } else { pal.text_muted },
+        ALIGN_CENTER,
+        VALIGN_CENTER,
+    );
 
-    let base_k = if cfg.eye_care.blue_light_enabled {
-        cfg.eye_care.color_temp_k
-    } else {
-        6500
-    };
-    let eff_k = base_k.saturating_sub(sunset_offset).max(2500);
+    let eff_k = cfg
+        .eye_care
+        .color_temp_k
+        .saturating_sub(sunset_offset)
+        .max(2500);
     let badge_txt = if sunset_offset > 0 {
         format!("{eff_k}K 日落渐暖")
     } else if cfg.eye_care.blue_light_enabled {
-        format!("{base_k}K")
+        let mode = if eff_k <= 3200 {
+            "极暖"
+        } else if eff_k <= 4400 {
+            "夜间"
+        } else if eff_k <= 5600 {
+            "阅读"
+        } else {
+            "日间"
+        };
+        format!("{eff_k}K {mode}")
     } else {
-        "6500K 日间".to_string()
+        format!("未开启 · {}K", cfg.eye_care.color_temp_k)
     };
 
     c.draw_text(
@@ -2632,13 +2716,13 @@ fn draw_tab_eyecare(
     c.draw_text(
         &badge_txt,
         &c.font_mono,
-        rect(x + 172.0, y + 14.0, x + 310.0, y + 32.0),
-        pal.amber,
+        rect(x + 172.0, y + 14.0, x + 330.0, y + 32.0),
+        if warm_on { pal.accent } else { pal.text_muted },
         ALIGN_LEFT,
         VALIGN_CENTER,
     );
     c.draw_text(
-        "拖动滑块实时调节硬件色温，修图软件/全屏游戏自动恢复原色",
+        "拖动滑块或点预设自动开启，修图与全屏游戏自动恢复原色",
         &c.font_small,
         rect(x + 54.0, y + 32.0, x + w - 70.0, y + 48.0),
         pal.text_muted,
@@ -2647,32 +2731,34 @@ fn draw_tab_eyecare(
     );
 
     let sw1 = rect(x + w - 54.0, y + 20.0, x + w - 16.0, y + 42.0);
-    c.draw_switch(sw1, cfg.eye_care.blue_light_enabled, pal.amber, pal);
+    c.draw_switch(sw1, cfg.eye_care.blue_light_enabled, pal.accent, pal);
     zones.push(HitZone { rect: sw1, action: HitAction::ToggleBlueLight });
 
     // 连续色温滑块 (2700K - 6500K)
     let sy = y + 76.0;
+    let track_col = if warm_on { pal.accent } else { pal.text_muted };
     c.draw_text("更暖 2700K", &c.font_mono, rect(x + 16.0, sy - 9.0, x + 94.0, sy + 9.0), pal.text_muted, ALIGN_LEFT, VALIGN_CENTER);
     c.draw_text("标准 6500K", &c.font_mono, rect(x + w - 94.0, sy - 9.0, x + w - 16.0, sy + 9.0), pal.text_muted, ALIGN_RIGHT, VALIGN_CENTER);
     let track = rect(x + 100.0, sy - 2.5, x + w - 100.0, sy + 2.5);
     c.fill_rounded_rect(track, 2.5, pal.segment_track);
     let ratio = ((cfg.eye_care.color_temp_k.clamp(2700, 6500) - 2700) as f32) / (6500.0 - 2700.0);
     let kx = track.left + ratio * (track.right - track.left);
-    c.fill_rounded_rect(rect(track.left, track.top, kx, track.bottom), 2.5, pal.amber);
+    c.fill_rounded_rect(rect(track.left, track.top, kx, track.bottom), 2.5, track_col);
     let knob = rect(kx - 8.5, sy - 8.5, kx + 8.5, sy + 8.5);
     c.fill_rounded_rect(knob, 8.5, rgb(0xFFFFFF));
-    c.stroke_rounded_rect(knob, 8.5, 1.5, pal.amber);
+    c.stroke_rounded_rect(knob, 8.5, 1.8, track_col);
 
     c.draw_line(x + 16.0, y + 106.0, x + w - 16.0, y + 106.0, 1.0, pal.divider);
 
-    // 分段预设 + 夜间自动开启
+    // 分段预设（±100K 内双向联动高亮）+ 夜间自动开启
     let presets = [(5000u32, "阅读 5000K"), (3800, "夜间 3800K"), (2800, "极暖 2800K")];
     let p_track = rect(x + 16.0, y + 116.0, x + 286.0, y + 146.0);
     c.fill_rounded_rect(p_track, 8.0, pal.segment_track);
     let pw = (p_track.right - p_track.left - 6.0) / 3.0;
     for (i, (k, lbl)) in presets.iter().enumerate() {
         let r = rect(p_track.left + 3.0 + i as f32 * pw, p_track.top + 3.0, p_track.left + 3.0 + (i + 1) as f32 * pw, p_track.bottom - 3.0);
-        let active = cfg.eye_care.blue_light_enabled && cfg.eye_care.color_temp_k == *k;
+        let active = cfg.eye_care.blue_light_enabled
+            && cfg.eye_care.color_temp_k.abs_diff(*k) <= 100;
         if active {
             c.fill_rounded_rect(r, 6.0, pal.segment_active);
         }
@@ -2681,20 +2767,32 @@ fn draw_tab_eyecare(
     }
 
     let sw_night = rect(x + w - 54.0, y + 120.0, x + w - 16.0, y + 142.0);
-    c.draw_switch(sw_night, cfg.eye_care.night_schedule_enabled, pal.amber, pal);
+    c.draw_switch(sw_night, cfg.eye_care.night_schedule_enabled, pal.accent, pal);
     zones.push(HitZone { rect: sw_night, action: HitAction::ToggleNightSchedule });
     c.draw_text("夜间自动开启", &c.font_small, rect(sw_night.left - 92.0, y + 116.0, sw_night.left - 8.0, y + 146.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
 
-    // 卡片 2：日落式无打扰护眼 + 20-20-20 规则分组白卡
+    // 卡片 2：日落式无打扰护眼 + 20-20-20 规则分组白卡（严格一行一设置）
     let c2_top = y + 172.0;
-    let card2 = rect(x, c2_top, x + w, c2_top + 228.0);
+    let card2 = rect(x, c2_top, x + w, c2_top + 278.0);
     draw_card(c, pal, card2, 12.0);
 
     // 行 1：日落式无打扰护眼 (66 DIP)
     let r1_y = c2_top;
     let sun_ico = rect(x + 16.0, r1_y + 16.0, x + 44.0, r1_y + 44.0);
-    c.fill_rounded_rect(sun_ico, 8.0, pal.amber_soft_bg);
-    c.draw_text("◐", &c.font_body_medium, sun_ico, pal.amber, ALIGN_CENTER, VALIGN_CENTER);
+    let sun_on = cfg.eye_care.sunset_cue_enabled;
+    c.fill_rounded_rect(
+        sun_ico,
+        8.0,
+        if sun_on { pal.accent_soft_bg } else { pal.control_bg },
+    );
+    c.draw_text(
+        "◐",
+        &c.font_body_medium,
+        sun_ico,
+        if sun_on { pal.accent } else { pal.text_muted },
+        ALIGN_CENTER,
+        VALIGN_CENTER,
+    );
     c.draw_text("日落式无打扰护眼", &c.font_body_medium, rect(x + 54.0, r1_y + 12.0, x + 280.0, r1_y + 30.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     c.draw_text(
         &format!("休息前最后 {} 分钟悄悄把屏幕调暖，不突然弹窗打断思路", cfg.eye_care.sunset_lead_min),
@@ -2705,56 +2803,53 @@ fn draw_tab_eyecare(
         VALIGN_CENTER,
     );
     let sw_sun = rect(x + w - 54.0, r1_y + 22.0, x + w - 16.0, r1_y + 44.0);
-    c.draw_switch(sw_sun, cfg.eye_care.sunset_cue_enabled, pal.amber, pal);
+    c.draw_switch(sw_sun, cfg.eye_care.sunset_cue_enabled, pal.accent, pal);
     zones.push(HitZone { rect: sw_sun, action: HitAction::ToggleSunsetCue });
     let lead_r = rect(sw_sun.left - 96.0, r1_y + 19.0, sw_sun.left - 10.0, r1_y + 47.0);
     draw_outline_btn(c, pal, lead_r, &format!("提前 {} 分 ▾", cfg.eye_care.sunset_lead_min), hover == Some(HitAction::CycleSunsetLeadMin), true);
     zones.push(HitZone { rect: lead_r, action: HitAction::CycleSunsetLeadMin });
 
-    // 行 2：启用 20-20-20 远眺提醒 (54 DIP)
+    // 行 2：启用 20-20-20 远眺提醒 (53 DIP)
     let r2_y = r1_y + 66.0;
     c.draw_line(x + 16.0, r2_y, x + w - 16.0, r2_y, 1.0, pal.divider);
-    c.draw_text("启用 20-20-20 远眺休息提醒", &c.font_body, rect(x + 16.0, r2_y, x + 320.0, r2_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sw_eye = rect(x + w - 54.0, r2_y + 16.0, x + w - 16.0, r2_y + 38.0);
-    c.draw_switch(sw_eye, cfg.eye_care.enabled, pal.sage, pal);
+    c.draw_text("启用 20-20-20 远眺休息提醒", &c.font_body, rect(x + 16.0, r2_y, x + 320.0, r2_y + 53.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sw_eye = rect(x + w - 54.0, r2_y + 15.5, x + w - 16.0, r2_y + 37.5);
+    c.draw_switch(sw_eye, cfg.eye_care.enabled, pal.accent, pal);
     zones.push(HitZone { rect: sw_eye, action: HitAction::ToggleEyeCareEnabled });
 
-    // 行 3：用眼 / 休息 / 离开自动重置 (54 DIP)
-    let r3_y = r2_y + 54.0;
+    // 行 3：用眼 / 休息 / 离开自动重置 (53 DIP)
+    let r3_y = r2_y + 53.0;
     c.draw_line(x + 16.0, r3_y, x + w - 16.0, r3_y, 1.0, pal.divider);
-    c.draw_text("休息节奏（点击可切换）", &c.font_body, rect(x + 16.0, r3_y, x + 230.0, r3_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("休息节奏", &c.font_body, rect(x + 16.0, r3_y, x + 230.0, r3_y + 53.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
 
-    let b3 = rect(x + w - 112.0, r3_y + 13.0, x + w - 16.0, r3_y + 41.0);
-    draw_outline_btn(c, pal, b3, &format!("空闲{}分 ▾", cfg.eye_care.idle_reset_min), hover == Some(HitAction::CycleIdleReset), true);
+    let b3 = rect(x + w - 112.0, r3_y + 12.5, x + w - 16.0, r3_y + 40.5);
+    draw_outline_btn(c, pal, b3, &format!("空闲 {} 分 ▾", cfg.eye_care.idle_reset_min), hover == Some(HitAction::CycleIdleReset), true);
     zones.push(HitZone { rect: b3, action: HitAction::CycleIdleReset });
 
-    let b2 = rect(b3.left - 84.0, r3_y + 13.0, b3.left - 8.0, r3_y + 41.0);
-    draw_outline_btn(c, pal, b2, &format!("休{}秒 ▾", cfg.eye_care.rest_duration_sec), hover == Some(HitAction::CycleRestDuration), true);
+    let b2 = rect(b3.left - 86.0, r3_y + 12.5, b3.left - 8.0, r3_y + 40.5);
+    draw_outline_btn(c, pal, b2, &format!("休 {} 秒 ▾", cfg.eye_care.rest_duration_sec), hover == Some(HitAction::CycleRestDuration), true);
     zones.push(HitZone { rect: b2, action: HitAction::CycleRestDuration });
 
-    let b1 = rect(b2.left - 86.0, r3_y + 13.0, b2.left - 8.0, r3_y + 41.0);
-    draw_outline_btn(c, pal, b1, &format!("每{}分 ▾", cfg.eye_care.work_interval_min), hover == Some(HitAction::CycleWorkInterval), true);
+    let b1 = rect(b2.left - 88.0, r3_y + 12.5, b2.left - 8.0, r3_y + 40.5);
+    draw_outline_btn(c, pal, b1, &format!("每 {} 分 ▾", cfg.eye_care.work_interval_min), hover == Some(HitAction::CycleWorkInterval), true);
     zones.push(HitZone { rect: b1, action: HitAction::CycleWorkInterval });
 
-    // 行 4：预告卡位置与全屏免打扰 (54 DIP)
-    let r4_y = r3_y + 54.0;
+    // 行 4：预告卡位置 (53 DIP)
+    let r4_y = r3_y + 53.0;
     c.draw_line(x + 16.0, r4_y, x + w - 16.0, r4_y, 1.0, pal.divider);
-    c.draw_text("预告卡位置", &c.font_body, rect(x + 16.0, r4_y, x + 180.0, r4_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sw_dnd = rect(x + w - 54.0, r4_y + 16.0, x + w - 16.0, r4_y + 38.0);
-    c.draw_switch(sw_dnd, cfg.eye_care.fullscreen_dnd, pal.sage, pal);
-    zones.push(HitZone { rect: sw_dnd, action: HitAction::ToggleFullscreenDnd });
-    c.draw_text(
-        "全屏/游戏免打扰",
-        &c.font_small,
-        rect(sw_dnd.left - 112.0, r4_y, sw_dnd.left - 8.0, r4_y + 54.0),
-        pal.text_secondary,
-        ALIGN_RIGHT,
-        VALIGN_CENTER,
-    );
-    let pos_r = rect(sw_dnd.left - 198.0, r4_y + 13.0, sw_dnd.left - 120.0, r4_y + 41.0);
+    c.draw_text("预告卡位置", &c.font_body, rect(x + 16.0, r4_y, x + 240.0, r4_y + 53.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let pos_r = rect(x + w - 98.0, r4_y + 12.5, x + w - 16.0, r4_y + 40.5);
     let pos_lbl = if cfg.eye_care.corner_position == "top-right" { "右上角 ▾" } else { "右下角 ▾" };
     draw_outline_btn(c, pal, pos_r, pos_lbl, hover == Some(HitAction::CycleCornerPos), false);
     zones.push(HitZone { rect: pos_r, action: HitAction::CycleCornerPos });
+
+    // 行 5：全屏 / 游戏免打扰 (53 DIP)
+    let r5_y = r4_y + 53.0;
+    c.draw_line(x + 16.0, r5_y, x + w - 16.0, r5_y, 1.0, pal.divider);
+    c.draw_text("全屏 / 游戏免打扰", &c.font_body, rect(x + 16.0, r5_y, x + 280.0, r5_y + 53.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sw_dnd = rect(x + w - 54.0, r5_y + 15.5, x + w - 16.0, r5_y + 37.5);
+    c.draw_switch(sw_dnd, cfg.eye_care.fullscreen_dnd, pal.accent, pal);
+    zones.push(HitZone { rect: sw_dnd, action: HitAction::ToggleFullscreenDnd });
 
     Some(track)
 }
@@ -2823,7 +2918,7 @@ fn draw_tab_features(
     c.draw_line(x + 16.0, r3, x + w - 16.0, r3, 1.0, pal.divider);
     c.draw_text("截图后双击选区直接复制并退出", &c.font_body, rect(x + 16.0, r3, x + 380.0, r3 + 48.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
     let sw3 = rect(x + w - 54.0, r3 + 13.0, x + w - 16.0, r3 + 35.0);
-    c.draw_switch(sw3, cfg.features.double_click_copy, pal.sage, pal);
+    c.draw_switch(sw3, cfg.features.double_click_copy, pal.accent, pal);
     zones.push(HitZone { rect: sw3, action: HitAction::ToggleDoubleClickCopy });
 
     // 行 4：录屏辅助 (48 DIP)
@@ -2834,8 +2929,8 @@ fn draw_tab_features(
     c.draw_text("点击波纹", &c.font_small, rect(sw4b.left - 66.0, r4, sw4b.left - 8.0, r4 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     let sw4a = rect(sw4b.left - 118.0, r4 + 13.0, sw4b.left - 80.0, r4 + 35.0);
     c.draw_text("录制电脑声音", &c.font_small, rect(sw4a.left - 96.0, r4, sw4a.left - 8.0, r4 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
-    c.draw_switch(sw4a, cfg.features.record_system_audio, pal.sage, pal);
-    c.draw_switch(sw4b, cfg.features.record_ripple, pal.sage, pal);
+    c.draw_switch(sw4a, cfg.features.record_system_audio, pal.accent, pal);
+    c.draw_switch(sw4b, cfg.features.record_ripple, pal.accent, pal);
     zones.push(HitZone { rect: sw4a, action: HitAction::ToggleRecordSystemAudio });
     zones.push(HitZone { rect: sw4b, action: HitAction::ToggleRecordRipple });
 
@@ -2847,8 +2942,8 @@ fn draw_tab_features(
     c.draw_text("连按3次空格翻译", &c.font_small, rect(sw5b.left - 112.0, r5, sw5b.left - 8.0, r5 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     let sw5a = rect(sw5b.left - 164.0, r5 + 13.0, sw5b.left - 126.0, r5 + 35.0);
     c.draw_text("Ctrl+V 连按换条", &c.font_small, rect(sw5a.left - 118.0, r5, sw5a.left - 8.0, r5 + 48.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
-    c.draw_switch(sw5a, cfg.features.ctrl_v_cycle_enabled, pal.sage, pal);
-    c.draw_switch(sw5b, cfg.input_translate.triple_space_trigger, pal.sage, pal);
+    c.draw_switch(sw5a, cfg.features.ctrl_v_cycle_enabled, pal.accent, pal);
+    c.draw_switch(sw5b, cfg.input_translate.triple_space_trigger, pal.accent, pal);
     zones.push(HitZone { rect: sw5a, action: HitAction::ToggleCtrlVCycle });
     zones.push(HitZone { rect: sw5b, action: HitAction::ToggleTripleSpaceTranslate });
 
@@ -2860,8 +2955,8 @@ fn draw_tab_features(
     c.draw_text("单目录便携", &c.font_small, rect(sw6b.left - 80.0, r6, sw6b.left - 8.0, r6 + 50.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
     let sw6a = rect(sw6b.left - 132.0, r6 + 14.0, sw6b.left - 94.0, r6 + 36.0);
     c.draw_text("开机静默自启", &c.font_small, rect(sw6a.left - 96.0, r6, sw6a.left - 8.0, r6 + 50.0), pal.text_secondary, ALIGN_RIGHT, VALIGN_CENTER);
-    c.draw_switch(sw6a, cfg.launch_at_startup, pal.sage, pal);
-    c.draw_switch(sw6b, cfg.portable_mode, pal.sage, pal);
+    c.draw_switch(sw6a, cfg.launch_at_startup, pal.accent, pal);
+    c.draw_switch(sw6b, cfg.portable_mode, pal.accent, pal);
     zones.push(HitZone { rect: sw6a, action: HitAction::ToggleLaunchAtStartup });
     zones.push(HitZone { rect: sw6b, action: HitAction::TogglePortableMode });
 
@@ -2917,7 +3012,7 @@ fn draw_tab_features(
                 };
                 (
                     format!("已是最新版本 (v{}{})", info.latest_version, date_part),
-                    pal.sage,
+                    pal.accent,
                     info.notes.clone(),
                     false,
                 )
@@ -2953,7 +3048,7 @@ fn draw_tab_features(
             "前往下载",
             &c.font_small,
             dl_btn,
-            rgb(0xFFFFFF),
+            pal.primary_btn_fg,
             ALIGN_CENTER,
             VALIGN_CENTER,
         );
@@ -3073,27 +3168,27 @@ fn draw_tab_appearance(
     zones: &mut Vec<HitZone>,
 ) {
     // 卡片 1：4 套迷你两栏主题可视化预览卡（浅色 / 深色 / 自动 / 暖光护眼）
-    let card1 = rect(x, y, x + w, y + 132.0);
+    let card1 = rect(x, y, x + w, y + 128.0);
     draw_card(c, pal, card1, 12.0);
-    c.draw_text("外观模式", &c.font_body_medium, rect(x + 16.0, y + 12.0, x + 160.0, y + 32.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    c.draw_text("外观模式", &c.font_body_medium, rect(x + 16.0, y + 11.0, x + 160.0, y + 30.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
 
     let gap = 12.0;
     let cw4 = (w - 32.0 - gap * 3.0) / 4.0;
     let modes = [
-        ("浅色", HitAction::SetThemeLight, cfg.theme == "light" && !cfg.eye_care.blue_light_enabled, rgb(0xF2F2F4), rgb(0xFFFFFF), rgb(0x2558B8)),
-        ("深色", HitAction::SetThemeDark, cfg.theme == "dark" && !cfg.eye_care.blue_light_enabled, rgb(0x18181B), rgb(0x25252A), rgb(0x689BF2)),
-        ("自动", HitAction::SetThemeSystem, cfg.theme == "system" && !cfg.eye_care.blue_light_enabled, rgb(0xE8E8EC), rgb(0x1E1E22), rgb(0x2558B8)),
-        ("暖光护眼", HitAction::SetThemeWarmEye, cfg.eye_care.blue_light_enabled, rgb(0xFFF3DB), rgb(0xFFFBF2), rgb(0xF59E0B)),
+        ("浅色", HitAction::SetThemeLight, cfg.theme == "light" && !cfg.eye_care.blue_light_enabled, rgb(0xF2F2F4), rgb(0xFFFFFF), accent_colors(crate::core::theme::accent_code_from_name(&cfg.accent_theme), false).0),
+        ("深色", HitAction::SetThemeDark, cfg.theme == "dark" && !cfg.eye_care.blue_light_enabled, rgb(0x18181B), rgb(0x25252A), accent_colors(crate::core::theme::accent_code_from_name(&cfg.accent_theme), true).0),
+        ("自动", HitAction::SetThemeSystem, cfg.theme == "system" && !cfg.eye_care.blue_light_enabled, rgb(0xE8E8EC), rgb(0x1E1E22), pal.accent),
+        ("暖光护眼", HitAction::SetThemeWarmEye, cfg.eye_care.blue_light_enabled, rgb(0xFFF3DB), rgb(0xFFFBF2), pal.accent),
     ];
     for (i, (lbl, act, sel, left_bg, right_bg, dot_col)) in modes.iter().enumerate() {
         let bx = x + 16.0 + i as f32 * (cw4 + gap);
-        let pr = rect(bx, y + 40.0, bx + cw4, y + 98.0);
+        let pr = rect(bx, y + 38.0, bx + cw4, y + 94.0);
         let is_h = hover == Some(*act);
         // 迷你两栏窗体预览
         c.fill_rounded_rect(pr, 10.0, *left_bg);
         let r_pane = rect(pr.left + cw4 * 0.34, pr.top + 5.0, pr.right - 5.0, pr.bottom - 5.0);
         c.fill_rounded_rect(r_pane, 6.0, *right_bg);
-        // 左侧迷你标识点（非 Mac 红黄绿）
+        // 左侧迷你标识点（统一跟随当前主题色）
         c.fill_rounded_rect(rect(pr.left + 8.0, pr.top + 10.0, pr.left + 18.0, pr.top + 20.0), 3.0, *dot_col);
         c.fill_rounded_rect(rect(r_pane.left + 8.0, r_pane.top + 10.0, r_pane.right - 14.0, r_pane.top + 15.0), 2.5, rgba(0x8C95A4, 0.35));
         c.fill_rounded_rect(rect(r_pane.left + 8.0, r_pane.top + 20.0, r_pane.right - 26.0, r_pane.top + 25.0), 2.5, rgba(0x8C95A4, 0.22));
@@ -3102,18 +3197,88 @@ fn draw_tab_appearance(
         c.draw_text(
             lbl,
             &c.font_small,
-            rect(bx, y + 102.0, bx + cw4, y + 122.0),
+            rect(bx, y + 98.0, bx + cw4, y + 118.0),
             if *sel { pal.accent } else { pal.text_secondary },
             ALIGN_CENTER,
             VALIGN_CENTER,
         );
-        zones.push(HitZone { rect: rect(bx, y + 40.0, bx + cw4, y + 122.0), action: *act });
+        zones.push(HitZone { rect: rect(bx, y + 38.0, bx + cw4, y + 118.0), action: *act });
+    }
+
+    // 卡片 1B：全局主题配色（4 选 1，独立于浅/深色，实时换色零重启）
+    let ca_y = y + 138.0;
+    let card_accent = rect(x, ca_y, x + w, ca_y + 82.0);
+    draw_card(c, pal, card_accent, 12.0);
+    c.draw_text(
+        "主题配色",
+        &c.font_body_medium,
+        rect(x + 16.0, ca_y + 10.0, x + 120.0, ca_y + 28.0),
+        pal.text_primary,
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+    c.draw_text(
+        "按钮、开关、选框与护眼提示统一跟随",
+        &c.font_small,
+        rect(x + 86.0, ca_y + 10.0, x + w - 16.0, ca_y + 28.0),
+        pal.text_muted,
+        ALIGN_LEFT,
+        VALIGN_CENTER,
+    );
+
+    let accent_opts = [
+        (0u8, "ink", "石墨曜黑", "推荐"),
+        (1u8, "teal", "青釉松石", "护眼"),
+        (2u8, "indigo", "烟靛灰紫", "独特"),
+        (3u8, "blue", "经典钴蓝", "经典"),
+    ];
+    for (i, (code, key, lbl, tag)) in accent_opts.iter().enumerate() {
+        let bx = x + 16.0 + i as f32 * (cw4 + gap);
+        let br = rect(bx, ca_y + 34.0, bx + cw4, ca_y + 70.0);
+        let sel = cfg.accent_theme == *key;
+        let is_h = hover == Some(HitAction::SetAccentTheme(*code));
+        let (sw1, _, sw2, soft_bg, _, _) = accent_colors(*code, pal.is_dark);
+
+        c.fill_rounded_rect(br, 9.0, if sel { soft_bg } else { pal.control_bg });
+        c.stroke_rounded_rect(
+            br,
+            9.0,
+            if sel { 1.8 } else { 1.0 },
+            if sel || is_h { sw1 } else { pal.control_border },
+        );
+
+        // 双色棱镜色样
+        let dot_x = br.left + 10.0;
+        let dot_y = (br.top + br.bottom) * 0.5 - 7.0;
+        c.fill_rounded_rect(rect(dot_x, dot_y, dot_x + 14.0, dot_y + 14.0), 7.0, sw1);
+        c.fill_rounded_rect(rect(dot_x + 9.0, dot_y + 2.0, dot_x + 19.0, dot_y + 12.0), 5.0, sw2);
+
+        c.draw_text(
+            lbl,
+            &c.font_small,
+            rect(dot_x + 25.0, br.top, br.right - 34.0, br.bottom),
+            if sel { pal.text_primary } else { pal.text_secondary },
+            ALIGN_LEFT,
+            VALIGN_CENTER,
+        );
+        c.draw_text(
+            tag,
+            &c.font_badge,
+            rect(br.right - 36.0, br.top, br.right - 8.0, br.bottom),
+            if sel { sw1 } else { pal.text_muted },
+            ALIGN_RIGHT,
+            VALIGN_CENTER,
+        );
+        zones.push(HitZone {
+            rect: br,
+            action: HitAction::SetAccentTheme(*code),
+        });
     }
 
     // 卡片 2：截图工具栏矢量图标按钮自定义（100% 还原纯图标排布 + 悬停名称提示）
-    let c2_y = y + 146.0;
+    let c2_y = y + 230.0;
     let has_hidden = !cfg.toolbar.hidden_ids.is_empty();
-    let c2_h = if has_hidden { 134.0 } else { 96.0 };
+    let c2_h = if has_hidden { 130.0 } else { 96.0 };
     let card2 = rect(x, c2_y, x + w, c2_y + c2_h);
     draw_card(c, pal, card2, 12.0);
     c.draw_text(
@@ -3203,7 +3368,12 @@ fn draw_tab_appearance(
     let ok_col = if cfg.toolbar.style != "prism" { rgb(0x07C160) } else { pal.accent };
     let ok_r = rect(tx, ty, tx + btn_sz, ty + btn_sz);
     c.fill_rounded_rect(ok_r, 9.0, ok_col);
-    crate::modules::capture::draw_capture_tool_icon(c, "confirm", ok_r, rgb(0xFFFFFF));
+    crate::modules::capture::draw_capture_tool_icon(
+        c,
+        "confirm",
+        ok_r,
+        if cfg.toolbar.style != "prism" { rgb(0xFFFFFF) } else { pal.primary_btn_fg },
+    );
 
     if has_hidden {
         let hy = c2_y + c2_h - 38.0;
@@ -3255,12 +3425,12 @@ fn draw_tab_appearance(
     }
 
     // 卡片 3：工具栏尺寸 & 对齐方式 & 选框风格
-    let c3_y = c2_y + c2_h + 14.0;
-    let card3 = rect(x, c3_y, x + w, c3_y + 162.0);
+    let c3_y = c2_y + c2_h + 10.0;
+    let card3 = rect(x, c3_y, x + w, c3_y + 156.0);
     draw_card(c, pal, card3, 12.0);
 
-    c.draw_text("工具栏尺寸", &c.font_body, rect(x + 16.0, c3_y, x + 200.0, c3_y + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let sz_seg = rect(x + w - 186.0, c3_y + 13.0, x + w - 16.0, c3_y + 41.0);
+    c.draw_text("工具栏尺寸", &c.font_body, rect(x + 16.0, c3_y, x + 200.0, c3_y + 52.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let sz_seg = rect(x + w - 186.0, c3_y + 12.0, x + w - 16.0, c3_y + 40.0);
     c.fill_rounded_rect(sz_seg, 8.0, pal.segment_track);
     let sz_opts = [(0u8, "sm", "小"), (1, "md", "中"), (2, "lg", "大")];
     let sw3 = (sz_seg.right - sz_seg.left - 6.0) / 3.0;
@@ -3272,10 +3442,10 @@ fn draw_tab_appearance(
         zones.push(HitZone { rect: r, action: HitAction::SetToolbarSize(*code) });
     }
 
-    let r2 = c3_y + 54.0;
+    let r2 = c3_y + 52.0;
     c.draw_line(x + 16.0, r2, x + w - 16.0, r2, 1.0, pal.divider);
-    c.draw_text("工具栏对齐", &c.font_body, rect(x + 16.0, r2, x + 200.0, r2 + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let al_seg = rect(x + w - 216.0, r2 + 13.0, x + w - 16.0, r2 + 41.0);
+    c.draw_text("工具栏对齐", &c.font_body, rect(x + 16.0, r2, x + 200.0, r2 + 52.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let al_seg = rect(x + w - 216.0, r2 + 12.0, x + w - 16.0, r2 + 40.0);
     c.fill_rounded_rect(al_seg, 8.0, pal.segment_track);
     let al_opts = [(0u8, "left", "左对齐"), (1, "center", "居中"), (2, "right", "右对齐")];
     let aw3 = (al_seg.right - al_seg.left - 6.0) / 3.0;
@@ -3287,12 +3457,12 @@ fn draw_tab_appearance(
         zones.push(HitZone { rect: r, action: HitAction::SetToolbarAlign(*code) });
     }
 
-    let r3 = c3_y + 108.0;
+    let r3 = c3_y + 104.0;
     c.draw_line(x + 16.0, r3, x + w - 16.0, r3, 1.0, pal.divider);
-    c.draw_text("选框与完成风格", &c.font_body, rect(x + 16.0, r3, x + 200.0, r3 + 54.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
-    let st_seg = rect(x + w - 186.0, r3 + 13.0, x + w - 16.0, r3 + 41.0);
+    c.draw_text("选框与完成风格", &c.font_body, rect(x + 16.0, r3, x + 200.0, r3 + 52.0), pal.text_primary, ALIGN_LEFT, VALIGN_CENTER);
+    let st_seg = rect(x + w - 186.0, r3 + 12.0, x + w - 16.0, r3 + 40.0);
     c.fill_rounded_rect(st_seg, 8.0, pal.segment_track);
-    let st_opts = [(1u8, "prism", "科技蓝"), (0, "wechat", "微信翠绿")];
+    let st_opts = [(1u8, "prism", "跟随主题"), (0, "wechat", "微信翠绿")];
     let sw2 = (st_seg.right - st_seg.left - 6.0) / 2.0;
     for (i, (code, key, lbl)) in st_opts.iter().enumerate() {
         let r = rect(st_seg.left + 3.0 + i as f32 * sw2, st_seg.top + 3.0, st_seg.left + 3.0 + (i + 1) as f32 * sw2, st_seg.bottom - 3.0);

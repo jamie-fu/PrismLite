@@ -97,6 +97,7 @@ pub struct AppConfig {
     pub launch_at_startup: bool,
     pub translate_engine: String, // "microsoft" | "google" | "youdao" | "index"
     pub theme: String,            // "system" | "light" | "dark"
+    pub accent_theme: String,     // "ink" | "teal" | "indigo" | "blue"
     pub portable_mode: bool,
     pub clipboard_capacity: u32, // 3..=30，默认 5
     pub eye_care: EyeCareConfig,
@@ -113,6 +114,7 @@ impl Default for AppConfig {
             launch_at_startup: false,
             translate_engine: "microsoft".to_string(),
             theme: "system".to_string(),
+            accent_theme: "ink".to_string(),
             portable_mode: false,
             clipboard_capacity: 5,
             eye_care: EyeCareConfig {
@@ -268,6 +270,11 @@ impl AppConfig {
                 cfg.theme = v;
             }
         }
+        if let Some(v) = get_str(&root, "accentTheme") {
+            if matches!(v.as_str(), "ink" | "teal" | "indigo" | "blue") {
+                cfg.accent_theme = v;
+            }
+        }
         if let Some(v) = get_bool(&root, "portableMode") {
             cfg.portable_mode = v;
         }
@@ -405,6 +412,7 @@ impl AppConfig {
                 "  \"launchAtStartup\": {},\n",
                 "  \"translateEngine\": {},\n",
                 "  \"theme\": {},\n",
+                "  \"accentTheme\": {},\n",
                 "  \"portableMode\": {},\n",
                 "  \"clipboardCapacity\": {},\n",
                 "  \"eyeCare\": {{\n",
@@ -451,6 +459,7 @@ impl AppConfig {
             self.launch_at_startup,
             json::to_string(&self.translate_engine),
             json::to_string(&self.theme),
+            json::to_string(&self.accent_theme),
             self.portable_mode,
             self.clipboard_capacity,
             self.eye_care.enabled,

@@ -8,14 +8,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_COMBINE_MODE_EXCLUDE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMBINE_MODE_EXCLUDE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::Win32::Graphics::DirectWrite::{
@@ -49,6 +50,8 @@ pub struct D2dCanvas {
     pub font_body_ellipsis: IDWriteTextFormat,
     pub font_body_medium: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
+    /// 超紧凑单行角标字体（9.5px，不换行，专用于快捷键角标）
+    pub font_badge: IDWriteTextFormat,
     pub font_mono: IDWriteTextFormat,
 }
 
@@ -118,6 +121,9 @@ impl D2dCanvas {
     ) -> Result<Self> {
         unsafe {
             rt.SetDpi(dpi, dpi);
+            // 显式锁死最高质量几何抗锯齿，防止箭头/圆角/斜线在部分环境下退化为锯齿
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
             let brush = rt.CreateSolidColorBrush(&Palette::LIGHT.text_primary, None)?;
 
             let font_brand = make_format(
@@ -168,6 +174,12 @@ impl D2dCanvas {
                 11.0,
                 true,
             )?;
+            let font_badge = make_ellipsis_format(
+                &dwrite,
+                w!("Consolas"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                9.5,
+            )?;
             let font_mono = make_format(
                 &dwrite,
                 w!("Consolas"),
@@ -189,6 +201,7 @@ impl D2dCanvas {
                 font_body_ellipsis,
                 font_body_medium,
                 font_small,
+                font_badge,
                 font_mono,
             })
         }
@@ -569,16 +582,23 @@ impl D2dCanvas {
             right: knob_x + knob_d,
             bottom: rect.top + pad + knob_d,
         };
-        self.fill_rounded_rect(
-            knob,
-            knob_d * 0.5,
+        let lum = 0.299 * active_color.r + 0.587 * active_color.g + 0.114 * active_color.b;
+        let knob_col = if checked && lum > 0.72 {
+            D2D1_COLOR_F {
+                r: 0.094,
+                g: 0.094,
+                b: 0.106,
+                a: 1.0,
+            }
+        } else {
             D2D1_COLOR_F {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
                 a: 1.0,
-            },
-        );
+            }
+        };
+        self.fill_rounded_rect(knob, knob_d * 0.5, knob_col);
     }
 }
 

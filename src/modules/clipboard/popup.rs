@@ -193,7 +193,7 @@ impl ClipPopupState {
                     &c.font_mono,
                     badge,
                     if is_active {
-                        rgb(0xFFFFFF)
+                        pal.primary_btn_fg
                     } else {
                         pal.text_secondary
                     },
@@ -256,7 +256,7 @@ impl ClipPopupState {
                         if row.pinned { "★" } else { "☆" },
                         &c.font_body,
                         pin_r,
-                        if row.pinned { pal.amber } else { pal.text_muted },
+                        if row.pinned { pal.accent } else { pal.text_muted },
                         ALIGN_CENTER,
                         VALIGN_CENTER,
                     );

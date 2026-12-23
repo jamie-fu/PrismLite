@@ -348,8 +348,8 @@ impl RecordBarState {
             c.fill_rounded_rect(rect(240.0, 18.0, 248.0, 26.0), 1.5, rgb(0xFFFFFF));
             c.draw_text("停止", &c.font_body_medium, rect(252.0, 8.0, 300.0, 36.0), rgb(0xFFFFFF), ALIGN_LEFT, VALIGN_CENTER);
         } else {
-            c.fill_rounded_rect(rect(240.0, 18.0, 248.0, 26.0), 4.0, rgb(0xFFFFFF));
-            c.draw_text("录制", &c.font_body_medium, rect(252.0, 8.0, 300.0, 36.0), rgb(0xFFFFFF), ALIGN_LEFT, VALIGN_CENTER);
+            c.fill_rounded_rect(rect(240.0, 18.0, 248.0, 26.0), 4.0, pal.primary_btn_fg);
+            c.draw_text("录制", &c.font_body_medium, rect(252.0, 8.0, 300.0, 36.0), pal.primary_btn_fg, ALIGN_LEFT, VALIGN_CENTER);
         }
 
         // 6. 关闭 × 图标

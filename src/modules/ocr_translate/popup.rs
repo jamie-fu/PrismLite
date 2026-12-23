@@ -339,6 +339,16 @@ impl OcrPopupState {
             c.fill_rounded_rect(pin_r, 7.0, pal.control_bg);
             c.stroke_rounded_rect(pin_r, 7.0, 1.0, pal.accent);
             c.draw_text("原位贴屏译文", &c.font_small, pin_r, pal.accent, ALIGN_CENTER, VALIGN_CENTER);
+        } else if !super::paddle_ocr::is_installed() && !self.payload.title.contains("翻译") {
+            // 未安装高精度插件时，在左下角提供极轻的升级入口
+            c.draw_text(
+                "升级高精度 OCR ↗",
+                &c.font_small,
+                rect(rx + 16.0, by0, rx + 150.0, by1),
+                pal.text_muted,
+                ALIGN_LEFT,
+                VALIGN_CENTER,
+            );
         } else {
             // 左侧显示轻状态（如 正在翻译... / 微软翻译）
             c.draw_text(
@@ -365,7 +375,7 @@ impl OcrPopupState {
             copy_label,
             &c.font_small,
             copy_r,
-            rgb(0xFFFFFF),
+            pal.primary_btn_fg,
             ALIGN_CENTER,
             VALIGN_CENTER,
         );
@@ -670,10 +680,27 @@ unsafe extern "system" fn ocr_wnd_proc(
                 // 底部按钮区
                 let foot_top = wh - 56.0;
                 if y >= foot_top + 8.0 && y <= wh - 8.0 {
-                    if x >= rx + 16.0 && x <= rx + 124.0 {
+                    if x >= rx + 16.0 && x <= rx + 148.0 {
                         if let Some((ox, oy, ow, oh, px)) = state.payload.overlay.take() {
                             pin::create_pin_window(ox, oy, ow as i32, oh as i32, px);
                             let _ = DestroyWindow(hwnd);
+                            return LRESULT(0);
+                        } else if !super::paddle_ocr::is_installed()
+                            && !state.payload.title.contains("翻译")
+                        {
+                            let url: Vec<u16> = "https://github.com/jamie-fu/PrismLite/releases/latest"
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+                            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                                None,
+                                PCWSTR(op.as_ptr()),
+                                PCWSTR(url.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                            );
                             return LRESULT(0);
                         }
                     }

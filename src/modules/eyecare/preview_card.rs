@@ -3,7 +3,7 @@
 //! - 提供「立即休息」「推迟 5 分钟」「跳过」三按钮，关闭即 DestroyWindow + Drop
 
 use crate::core::lifecycle::WM_APP_EYECARE_ACTION;
-use crate::core::theme::{Palette, apply_window_chrome, resolve_palette, rgb};
+use crate::core::theme::{Palette, apply_window_chrome, resolve_palette};
 use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, D2dCanvas, VALIGN_CENTER};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -61,12 +61,12 @@ impl PreviewState {
             c.rt.Clear(Some(&pal.card_bg));
         }
 
-        c.stroke_rounded_rect(rect(0.5, 0.5, CARD_W - 0.5, CARD_H - 0.5), 10.0, 1.0, pal.sage);
+        c.stroke_rounded_rect(rect(0.5, 0.5, CARD_W - 0.5, CARD_H - 0.5), 10.0, 1.0, pal.accent);
 
-        // 护眼绿徽标
+        // 主题色徽标
         let badge = rect(14.0, 14.0, 48.0, 48.0);
         c.fill_rounded_rect(badge, 8.0, pal.accent_soft_bg);
-        c.draw_text("🌿", &c.font_title, badge, pal.sage, ALIGN_CENTER, VALIGN_CENTER);
+        c.draw_text("🌿", &c.font_title, badge, pal.accent, ALIGN_CENTER, VALIGN_CENTER);
 
         // 标题与倒计时
         c.draw_text(
@@ -82,7 +82,7 @@ impl PreviewState {
             &format!("{secs}s 后休息"),
             &c.font_mono,
             rect(CARD_W - 88.0, 13.0, CARD_W - 14.0, 32.0),
-            pal.sage,
+            pal.accent,
             ALIGN_RIGHT,
             VALIGN_CENTER,
         );
@@ -102,8 +102,8 @@ impl PreviewState {
         let b2 = rect(140.0, btn_y, 236.0, btn_y + btn_h);
         let b3 = rect(244.0, btn_y, CARD_W - 14.0, btn_y + btn_h);
 
-        c.fill_rounded_rect(b1, 7.0, pal.sage);
-        c.draw_text("立即休息", &c.font_body_medium, b1, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
+        c.fill_rounded_rect(b1, 7.0, pal.accent);
+        c.draw_text("立即休息", &c.font_body_medium, b1, pal.primary_btn_fg, ALIGN_CENTER, VALIGN_CENTER);
 
         c.fill_rounded_rect(b2, 7.0, pal.control_bg);
         c.stroke_rounded_rect(b2, 7.0, 1.0, pal.control_border);
@@ -116,7 +116,7 @@ impl PreviewState {
         let bar_bg = rect(0.0, CARD_H - 3.0, CARD_W, CARD_H);
         c.fill_rect(bar_bg, pal.divider);
         let ratio = (self.remaining_ms as f32 / TOTAL_MS as f32).clamp(0.0, 1.0);
-        c.fill_rect(rect(0.0, CARD_H - 3.0, CARD_W * ratio, CARD_H), pal.sage);
+        c.fill_rect(rect(0.0, CARD_H - 3.0, CARD_W * ratio, CARD_H), pal.accent);
 
         if unsafe { c.rt.EndDraw(None, None) }.is_err() {
             self.canvas = None;

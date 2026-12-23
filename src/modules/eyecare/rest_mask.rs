@@ -99,7 +99,7 @@ impl RestMaskState {
                 x: cx + radius * a.cos(),
                 y: cy + radius * a.sin(),
             };
-            c.draw_line(prev.x, prev.y, cur.x, cur.y, 5.5, pal.sage);
+            c.draw_line(prev.x, prev.y, cur.x, cur.y, 5.5, pal.accent);
             prev = cur;
         }
 
@@ -116,7 +116,7 @@ impl RestMaskState {
             "远眺放松中",
             &c.font_small,
             rect(cx - 70.0, cy + 10.0, cx + 70.0, cy + 32.0),
-            pal.sage,
+            pal.accent,
             ALIGN_CENTER,
             VALIGN_CENTER,
         );

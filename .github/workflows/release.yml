@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "main") { $tag = "v0.2.5" }
+          if (-not $tag -or $tag -eq "main") { $tag = "v0.2.6" }
           $mainZip = "PrismLite-$tag-win64-portable.zip"
           $ocrZip = "PrismLite-ocr-pack-win64.zip"
           Copy-Item target\release\snowair-lite.exe PrismLite.exe -Force

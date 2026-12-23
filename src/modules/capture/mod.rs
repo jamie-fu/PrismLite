@@ -736,12 +736,14 @@ impl CaptureState {
                         0,
                         is_editing,
                         is_selected,
+                        &pal,
                     );
                 }
 
-                // 选区外框（微信翠绿 #07C160 或克制钴蓝 #4B83E8，贴边内缩防止裁剪）
+                // 选区外框（微信翠绿 #07C160 或跟随全局主题色，外白内主题色双线防深色背景隐形）
                 let is_wechat = self.toolbar_cfg.style != "prism";
-                let frame_col = if is_wechat { rgb(0x07C160) } else { rgb(0x4B83E8) };
+                // 选框与文字提示也保持清晰可读
+    let frame_col = if is_wechat { rgb(0x07C160) } else { pal.accent };
                 let bl = sel_l.max(1.2);
                 let bt = sel_t.max(1.2);
                 let br = sel_r.min((w_dip - 1.2).max(bl + 1.0));
@@ -803,7 +805,9 @@ impl CaptureState {
                 let guide_col = if self.toolbar_cfg.style != "prism" {
                     rgba(0x07C160, 0.55)
                 } else {
-                    rgba(0x4B83E8, 0.55)
+                    let mut gc = pal.accent;
+                    gc.a = 0.55;
+                    gc
                 };
                 c.draw_line(0.0, gy, w_dip, gy, 1.0, guide_col);
                 c.draw_line(gx, 0.0, gx, h_dip, 1.0, guide_col);
@@ -857,6 +861,7 @@ impl CaptureState {
                     scale,
                     w_dip,
                     h_dip,
+                    &pal,
                 );
             }
 
@@ -2025,6 +2030,11 @@ fn draw_icon_toolbar(
     } else {
         pal.accent
     };
+    let accent_fg = if tb_cfg.style != "prism" {
+        rgb(0xFFFFFF)
+    } else {
+        pal.primary_btn_fg
+    };
 
     let raw_x = match tb_cfg.align.as_str() {
         "left" => sel_l,
@@ -2071,7 +2081,7 @@ fn draw_icon_toolbar(
             c.fill_rounded_rect(r, 7.0, pal.rail_item_hover_bg);
         }
         let icon_col = if active || fill_override.is_some() {
-            rgb(0xFFFFFF)
+            accent_fg
         } else if let Some(ov) = fg_override {
             ov
         } else if is_hover {
@@ -2111,7 +2121,7 @@ fn draw_icon_toolbar(
         }
 
         let main_col = if active {
-            rgb(0xFFFFFF)
+            accent_fg
         } else if h_main {
             pal.text_primary
         } else {
@@ -2720,8 +2730,9 @@ fn composite_annotations_d2d(
                 rgba(0x000000, 0.48),
             );
         }
+        let export_pal = Palette::LIGHT;
         for s in strokes {
-            draw_stroke_d2d(&canvas, s, scale, screen_bgra, vw, vh, ox, oy, false, false);
+            draw_stroke_d2d(&canvas, s, scale, screen_bgra, vw, vh, ox, oy, false, false, &export_pal);
         }
         if canvas.rt.EndDraw(None, None).is_err() {
             return false;
@@ -2751,6 +2762,7 @@ fn draw_stroke_d2d(
     oy: i32,
     is_editing: bool,
     is_selected: bool,
+    pal: &Palette,
 ) {
     if s.points.is_empty() {
         return;
@@ -2946,7 +2958,7 @@ fn draw_stroke_d2d(
                 c.stroke_rounded_rect(tr, 5.0, 1.2, col);
             } else if is_selected {
                 c.fill_rounded_rect(tr, 5.0, rgba(0x18181B, 0.22));
-                c.stroke_rounded_rect(tr, 5.0, 1.2, rgb(0x4B83E8));
+                c.stroke_rounded_rect(tr, 5.0, 1.2, pal.accent);
             }
             c.draw_text_styled(
                 &display,
@@ -2993,6 +3005,7 @@ fn draw_magnifier_hud(
     scale: f32,
     w_dip: f32,
     h_dip: f32,
+    pal: &Palette,
 ) {
     let cols = 11i32;
     let rows = 7i32;
@@ -3055,7 +3068,10 @@ fn draw_magnifier_hud(
         x0 + (half_c + 1) as f32 * cell,
         y0 + (half_r + 1) as f32 * cell,
     );
-    c.stroke_rounded_rect(center_box, 0.0, 1.8, rgb(0x4B83E8));
+    // 放大镜底卡始终为深色（#18181B），若当前强调色过深（如浅色模式下的石墨曜黑），自动提亮为银白保证对比度
+    let lum = 0.2126 * pal.accent.r + 0.7152 * pal.accent.g + 0.0722 * pal.accent.b;
+    let hud_accent = if lum < 0.25 { rgb(0xE4E4E7) } else { pal.accent };
+    c.stroke_rounded_rect(center_box, 0.0, 1.8, hud_accent);
 
     let (r, g, b) = magnifier::sample_rgb(bgra, vw, vh, cx_px, cy_px);
     let hex = magnifier::format_hex(r, g, b);
@@ -3074,7 +3090,7 @@ fn draw_magnifier_hud(
         "按 C 取色",
         &c.font_small,
         rect(x0 + 8.0, iy + 4.0, x0 + hud_w - 8.0, iy + 22.0),
-        rgb(0x689BF2),
+        hud_accent,
         ALIGN_RIGHT,
         VALIGN_CENTER,
     );
@@ -3091,7 +3107,9 @@ fn draw_magnifier_hud(
         VALIGN_CENTER,
     );
 
-    c.stroke_rounded_rect(card, 8.0, 1.0, rgba(0x4B83E8, 0.50));
+    let mut hud_border = hud_accent;
+    hud_border.a = 0.55;
+    c.stroke_rounded_rect(card, 8.0, 1.0, hud_border);
 }
 
 #[inline]

@@ -156,6 +156,7 @@ impl HostState {
 
     fn apply_config_update(&mut self) {
         let cfg = self.config.borrow().clone();
+        crate::core::theme::set_active_accent(&cfg.accent_theme);
         let conflicts = hotkey::rebind_all(self.hwnd, &cfg.hotkeys, cfg.input_translate.enabled);
 
         // 同步动态剪切板容量 (3..=30)
@@ -517,6 +518,7 @@ fn main() {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
     let config = Rc::new(RefCell::new(AppConfig::load()));
+    crate::core::theme::set_active_accent(&config.borrow().accent_theme);
     let silent_start = std::env::args().any(|a| a.eq_ignore_ascii_case("--silent"));
 
     let base_dir = config
@@ -904,6 +906,15 @@ unsafe extern "system" fn host_wnd_proc(
                                 "已恢复正常色温"
                             },
                         );
+                    }
+                } else if wparam.0 == 4 {
+                    let _ = state.eye_scheduler.toggle_pause();
+                    state.sync_eyecare_shared_cells();
+                    if let Some(sw) = state.settings_hwnd {
+                        ui::settings::refresh_live(sw, &cfg.theme);
+                    }
+                    if let Some(t) = &state.tray {
+                        t.update_tooltip(&cfg);
                     }
                 }
                 LRESULT(0)
