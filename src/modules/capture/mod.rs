@@ -24,9 +24,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, 
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, ID2D1Bitmap,
-};
+use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_PROPERTIES, ID2D1Bitmap};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
@@ -207,6 +205,8 @@ struct CaptureState {
     snap_rects: Vec<RECT>,
     canvas: Option<D2dCanvas>,
     bmp_screen: Option<ID2D1Bitmap>,
+    mag_bmp: Option<ID2D1Bitmap>,
+    mag_buf: [u8; 11 * 7 * 4],
     // 选区状态（屏幕物理像素坐标 0..vw, 0..vh）
     drag_mode: DragMode,
     has_sel: bool,
@@ -214,12 +214,17 @@ struct CaptureState {
     sel_start: (i32, i32),
     sel_rect: RECT,
     cursor_px: (i32, i32),
-    /// 局部重绘：鼠标移动取色阶段只重绘十字线与放大镜，避免每次全屏软件渲染（2K/4K 下会拖死主线程）
+    /// 局部重绘与 60fps 帧率合并状态：彻底避免高回报率鼠标在软件 D2D 上触发消息风暴/假死
     partial: bool,
+    force_full: bool,
     dirty: Vec<RECT>,
     have_frame: bool,
     painted_cur: (i32, i32),
+    painted_sel: RECT,
+    painted_has_sel: bool,
+    painted_selecting: bool,
     last_paint: std::time::Instant,
+    last_paint_dur_ms: u128,
     timer_pending: bool,
     // 工具栏交互状态（DIP 坐标）
     tb_hits: Vec<TbHit>,
@@ -274,6 +279,24 @@ impl CaptureState {
                     self.bmp_screen = c
                         .rt
                         .CreateBitmap(size, Some(self.screen_bgra.as_ptr() as *const _), pitch, &props)
+                        .ok();
+                    // 11×7 放大镜复用小位图（固定 96 DPI，单次 DrawBitmap 替代 77 次 fill_rect）
+                    let mag_props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    self.mag_bmp = c
+                        .rt
+                        .CreateBitmap(
+                            D2D_SIZE_U { width: 11, height: 7 },
+                            Some(self.mag_buf.as_ptr() as *const _),
+                            11 * 4,
+                            &mag_props,
+                        )
                         .ok();
                 }
                 self.canvas = Some(c);
@@ -607,7 +630,57 @@ impl CaptureState {
         }
     }
 
+    /// 自适应喘息节流重绘（供高频 WM_MOUSEMOVE 使用）
+    /// - 目标间隔 >= max(16ms, 上帧耗时×2)，始终保留至少一半 CPU 时间给键盘 Esc / 点击 / 松手
+    /// - 返回 true 表示已超过 120ms 仍被输入饥饿，调用方应在释放 &mut self 借用后同步 UpdateWindow
+    fn request_paint(&mut self, partial: bool) -> bool {
+        if !partial {
+            self.force_full = true;
+            self.partial = false;
+            self.dirty.clear();
+        } else if !self.force_full {
+            self.partial = true;
+        }
+        let min_interval = 16u128.max(self.last_paint_dur_ms.saturating_mul(2)).min(120);
+        let elapsed = self.last_paint.elapsed().as_millis();
+        unsafe {
+            if elapsed >= 120 {
+                if self.timer_pending {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), 77);
+                    self.timer_pending = false;
+                }
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                true
+            } else if elapsed >= min_interval {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                false
+            } else {
+                if !self.timer_pending {
+                    self.timer_pending = true;
+                    let wait_ms = (min_interval - elapsed).clamp(4, 120) as u32;
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), 77, wait_ms, None);
+                }
+                false
+            }
+        }
+    }
+
+    /// 离散交互（点击/松手/按键）立即全量重绘
+    fn request_paint_now(&mut self) {
+        unsafe {
+            if self.timer_pending {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), 77);
+                self.timer_pending = false;
+            }
+            self.force_full = true;
+            self.partial = false;
+            self.dirty.clear();
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn paint(&mut self) {
+        let frame_t0 = std::time::Instant::now();
         self.ensure_gpu_bitmaps();
         let pal = resolve_palette(&self.theme_mode);
         let scale = self.scale();
@@ -620,59 +693,83 @@ impl CaptureState {
         let sel_b = sel.bottom as f32 / scale;
         let sel_w_px = sel.right - sel.left;
         let sel_h_px = sel.bottom - sel.top;
+        let is_selecting = matches!(self.drag_mode, DragMode::Selecting);
 
         let mut new_hits = Vec::with_capacity(20);
         let mut new_tb_box: Option<D2D_RECT_F> = None;
 
+        let hint_hw = if self.purpose == CapturePurpose::RecordPick { 410.0 } else { 490.0 };
+        let hint_hx = ((w_dip - hint_hw) * 0.5).max(12.0);
+        let hint_rect = rect(hint_hx - 2.0, 12.0, hint_hx + hint_hw + 2.0, 44.0);
+
+        let sel_same = sel.left == self.painted_sel.left
+            && sel.top == self.painted_sel.top
+            && sel.right == self.painted_sel.right
+            && sel.bottom == self.painted_sel.bottom;
+
         // 局部重绘裁剪区（DIP, 是否需要绘制放大镜）；None 表示整屏
-        // 4 条十字准星细条不再重复绘制 11×7 放大镜，大幅降低鼠标移动 CPU 耗时
-        self.last_paint = std::time::Instant::now();
-        let clips: Vec<(Option<D2D_RECT_F>, bool)> = if self.partial && self.have_frame {
-            let (vw, vh) = (self.vw, self.vh);
-            let rad = (200.0 * scale) as i32;
-            let mut rects: Vec<(RECT, bool)> = Vec::with_capacity(6);
-            for (cx, cy) in [self.painted_cur, self.cursor_px] {
-                rects.push((RECT { left: 0, top: cy - 3, right: vw, bottom: cy + 4 }, false));
-                rects.push((RECT { left: cx - 3, top: 0, right: cx + 4, bottom: vh }, false));
+        let use_partial = self.partial && !self.force_full && self.have_frame;
+        let clips: Vec<(Option<D2D_RECT_F>, bool)> = if use_partial && !self.has_sel && !self.painted_has_sel && sel_same {
+            // 阶段 A：未选区仅移动十字准星与放大镜
+            let mut list: Vec<(Option<D2D_RECT_F>, bool)> = Vec::with_capacity(6);
+            let old_cx = self.painted_cur.0 as f32 / scale;
+            let old_cy = self.painted_cur.1 as f32 / scale;
+            let new_cx = self.cursor_px.0 as f32 / scale;
+            let new_cy = self.cursor_px.1 as f32 / scale;
+            for (cx, cy) in [(old_cx, old_cy), (new_cx, new_cy)] {
+                list.push((Some(clamp_rect(rect(0.0, cy - 3.0, w_dip, cy + 3.0), w_dip, h_dip)), false));
+                list.push((Some(clamp_rect(rect(cx - 3.0, 0.0, cx + 3.0, h_dip), w_dip, h_dip)), false));
             }
-            rects.push((
-                RECT {
-                    left: self.painted_cur.0 - rad,
-                    top: self.painted_cur.1 - rad,
-                    right: self.painted_cur.0 + rad,
-                    bottom: self.painted_cur.1 + rad,
-                },
-                false,
-            ));
-            rects.push((
-                RECT {
-                    left: self.cursor_px.0 - rad,
-                    top: self.cursor_px.1 - rad,
-                    right: self.cursor_px.0 + rad,
-                    bottom: self.cursor_px.1 + rad,
-                },
-                true,
-            ));
-            rects
-                .into_iter()
-                .map(|(r, mag)| {
-                    (
-                        Some(rect(
-                            r.left.clamp(0, vw) as f32 / scale,
-                            r.top.clamp(0, vh) as f32 / scale,
-                            r.right.clamp(0, vw) as f32 / scale,
-                            r.bottom.clamp(0, vh) as f32 / scale,
-                        )),
-                        mag,
-                    )
-                })
-                .collect()
+            let old_mag = pad_rect(
+                magnifier_rect_dip(self.painted_cur.0, self.painted_cur.1, scale, w_dip, h_dip),
+                3.0,
+                w_dip,
+                h_dip,
+            );
+            let new_mag = pad_rect(
+                magnifier_rect_dip(self.cursor_px.0, self.cursor_px.1, scale, w_dip, h_dip),
+                3.0,
+                w_dip,
+                h_dip,
+            );
+            list.push((Some(old_mag), false));
+            list.push((Some(new_mag), true));
+            list
+        } else if use_partial && self.has_sel && self.painted_has_sel && is_selecting && self.painted_selecting {
+            // 阶段 B：拖拽框选只重绘「旧选区∪新选区+尺寸胶囊」以及旧/新放大镜小块
+            let old_l = self.painted_sel.left as f32 / scale;
+            let old_t = self.painted_sel.top as f32 / scale;
+            let old_r = self.painted_sel.right as f32 / scale;
+            let old_b = self.painted_sel.bottom as f32 / scale;
+            let old_pill = sel_pill_rect_dip(self.painted_sel, self.purpose, self.painted_has_sel, scale, w_dip);
+            let new_pill = sel_pill_rect_dip(sel, self.purpose, self.has_sel, scale, w_dip);
+            let sel_box = pad_rect(
+                rect(old_l.min(sel_l), old_t.min(sel_t), old_r.max(sel_r), old_b.max(sel_b)),
+                10.0,
+                w_dip,
+                h_dip,
+            );
+            let sel_dirty = clamp_rect(union_rect(sel_box, union_rect(old_pill, new_pill)), w_dip, h_dip);
+            let old_mag = pad_rect(
+                magnifier_rect_dip(self.painted_cur.0, self.painted_cur.1, scale, w_dip, h_dip),
+                3.0,
+                w_dip,
+                h_dip,
+            );
+            let new_mag = pad_rect(
+                magnifier_rect_dip(self.cursor_px.0, self.cursor_px.1, scale, w_dip, h_dip),
+                3.0,
+                w_dip,
+                h_dip,
+            );
+            vec![(Some(sel_dirty), false), (Some(old_mag), false), (Some(new_mag), true)]
         } else {
             self.dirty.clear();
             vec![(None, true)]
         };
         self.partial = false;
-        self.painted_cur = self.cursor_px;
+        self.force_full = false;
+        let next_painted_cur = self.cursor_px;
 
         let Some(c) = &self.canvas else { return };
 
@@ -683,32 +780,26 @@ impl CaptureState {
                 c.rt.PushAxisAlignedClip(&cr, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
             }
 
-            // 1. 直接绘制唯一一份原屏位图（省去整屏 dimmed_bgra 副本，内存峰值减半）
+            // 1. 仅采样并拷贝裁剪子矩形的原屏像素（局部重绘不再反复整屏光栅化 2K/4K 位图）
             if let Some(scr) = &self.bmp_screen {
-                let dst = rect(0.0, 0.0, w_dip, h_dip);
-                c.rt.DrawBitmap(
-                    scr,
-                    Some(&dst),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    Some(&dst),
-                );
+                let sub = clip.unwrap_or_else(|| rect(0.0, 0.0, w_dip, h_dip));
+                c.draw_bitmap_nearest(scr, sub, sub);
             }
 
-            // 2. 用 4 块半透明暗幕围住高亮选区（未选区时铺单块半透明暗幕）
+            // 2. 用 4 块像素对齐暗幕围住高亮选区（关闭逐图元 AA，软件渲染极速）
             let mask_col = rgba(0x000000, 0.52);
             if sel_w_px > 2 && sel_h_px > 2 {
                 if sel_t > 0.0 {
-                    c.fill_rect(rect(0.0, 0.0, w_dip, sel_t), mask_col);
+                    c.fill_rect_aliased(rect(0.0, 0.0, w_dip, sel_t), mask_col);
                 }
                 if sel_b < h_dip {
-                    c.fill_rect(rect(0.0, sel_b, w_dip, h_dip), mask_col);
+                    c.fill_rect_aliased(rect(0.0, sel_b, w_dip, h_dip), mask_col);
                 }
                 if sel_l > 0.0 {
-                    c.fill_rect(rect(0.0, sel_t, sel_l, sel_b), mask_col);
+                    c.fill_rect_aliased(rect(0.0, sel_t, sel_l, sel_b), mask_col);
                 }
                 if sel_r < w_dip {
-                    c.fill_rect(rect(sel_r, sel_t, w_dip, sel_b), mask_col);
+                    c.fill_rect_aliased(rect(sel_r, sel_t, w_dip, sel_b), mask_col);
                 }
 
                 // 先渲染多框叠加聚光灯暗幕（框内保留 100% 原始清晰度像素）
@@ -795,7 +886,7 @@ impl CaptureState {
                 c.fill_rounded_rect(pill, 4.0, rgba(0x18181B, 0.84));
                 c.draw_text(&dim_text, &c.font_mono, pill, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
             } else {
-                c.fill_rect(rect(0.0, 0.0, w_dip, h_dip), mask_col);
+                c.fill_rect_aliased(rect(0.0, 0.0, w_dip, h_dip), mask_col);
             }
 
             // 未确认选区时绘制全屏 1px 十字对齐准星 + 顶部轻量操作引导条（框选后自动消失）
@@ -812,17 +903,18 @@ impl CaptureState {
                 c.draw_line(0.0, gy, w_dip, gy, 1.0, guide_col);
                 c.draw_line(gx, 0.0, gx, h_dip, 1.0, guide_col);
 
-                let hint_txt = if self.purpose == CapturePurpose::RecordPick {
-                    "拖动框选录屏区域 · 直接按 Enter 全屏录制 · 右键 / Esc 取消"
-                } else {
-                    "拖动框选截图 · 单击截当前窗口 · 方向键微调 · C 取色 · 右键 / Esc 取消"
-                };
-                let hw = if self.purpose == CapturePurpose::RecordPick { 410.0 } else { 490.0 };
-                let hx = ((w_dip - hw) * 0.5).max(12.0);
-                let hr = rect(hx, 14.0, hx + hw, 42.0);
-                c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
-                c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
-                c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
+                // 仅当裁剪区与顶部引导条相交时才排版绘制文字，避免每帧重复 DirectWrite 排版
+                if clip.is_none_or(|cr| rects_intersect(cr, hint_rect)) {
+                    let hint_txt = if self.purpose == CapturePurpose::RecordPick {
+                        "拖动框选录屏区域 · 直接按 Enter 全屏录制 · 右键 / Esc 取消"
+                    } else {
+                        "拖动框选截图 · 单击截当前窗口 · 方向键微调 · C 取色 · 右键 / Esc 取消"
+                    };
+                    let hr = rect(hint_hx, 14.0, hint_hx + hint_hw, 42.0);
+                    c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
+                    c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
+                    c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
+                }
             }
 
             // 5. 选区确认后绘制纯矢量图标浮动工具栏（完全遵循外观页的显隐/尺寸/对齐配置）
@@ -850,7 +942,7 @@ impl CaptureState {
                 new_tb_box = Some(tb_r);
                 new_hits = hits;
             } else if draw_mag {
-                // 6. 未确认选区时仅在放大镜脏区绘制 1 次 11×7 像素网格放大镜 HUD
+                // 6. 未确认选区/框选中仅在放大镜脏区绘制 1 次 11×7 像素网格放大镜 HUD
                 draw_magnifier_hud(
                     c,
                     &self.screen_bgra,
@@ -862,6 +954,8 @@ impl CaptureState {
                     w_dip,
                     h_dip,
                     &pal,
+                    self.mag_bmp.as_ref(),
+                    &mut self.mag_buf,
                 );
             }
 
@@ -871,12 +965,21 @@ impl CaptureState {
             }
 
             let res = c.rt.EndDraw(None, None);
+            // 帧时间必须在 EndDraw 完成后记录，并记下本帧耗时以供自适应喘息节流使用
+            let now = std::time::Instant::now();
+            self.last_paint_dur_ms = now.duration_since(frame_t0).as_millis();
+            self.last_paint = now;
             if res.is_err() {
                 self.canvas = None;
                 self.bmp_screen = None;
+                self.mag_bmp = None;
                 self.have_frame = false;
             } else {
                 self.have_frame = true;
+                self.painted_cur = next_painted_cur;
+                self.painted_sel = sel;
+                self.painted_has_sel = self.has_sel;
+                self.painted_selecting = is_selecting;
             }
         }
 
@@ -887,6 +990,7 @@ impl CaptureState {
 
 impl Drop for CaptureState {
     fn drop(&mut self) {
+        self.mag_bmp = None;
         self.bmp_screen = None;
         self.canvas = None;
     }
@@ -1142,6 +1246,8 @@ pub fn start_session(
             snap_rects,
             canvas: None,
             bmp_screen: None,
+            mag_bmp: None,
+            mag_buf: [255u8; 11 * 7 * 4],
             drag_mode: DragMode::None,
             has_sel: false,
             hover_snap_rect: init_snap,
@@ -1149,10 +1255,15 @@ pub fn start_session(
             sel_rect: init_snap.unwrap_or_default(),
             cursor_px: (init_cx, init_cy),
             partial: false,
+            force_full: true,
             dirty: Vec::new(),
             have_frame: false,
             painted_cur: (init_cx, init_cy),
+            painted_sel: init_snap.unwrap_or_default(),
+            painted_has_sel: false,
+            painted_selecting: false,
             last_paint: std::time::Instant::now(),
+            last_paint_dur_ms: 0,
             timer_pending: false,
             tb_hits: Vec::new(),
             tb_box_dip: None,
@@ -1492,8 +1603,7 @@ unsafe extern "system" fn capture_wnd_proc(
                         let ny = (state.cursor_px.1 + dy).clamp(0, (state.vh - 1).max(0));
                         state.cursor_px = (nx, ny);
                         let _ = SetCursorPos(state.vx + nx, state.vy + ny);
-                        state.partial = true;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        let _ = state.request_paint(true);
                     }
                 }
                 LRESULT(0)
@@ -1709,14 +1819,13 @@ unsafe extern "system" fn capture_wnd_proc(
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let old_cur = state.cursor_px;
                 let old_sel = state.sel_rect;
                 state.cursor_px = (x, y);
+                let mut erased = false;
                 if state.has_sel && state.ann.active_tool == ToolKind::Eraser && (wparam.0 & 1) != 0 {
                     let s = state.normalized_sel();
                     if x >= s.left && x <= s.right && y >= s.top && y <= s.bottom && state.ann.erase_at(x, y) {
-                        state.partial = false;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        erased = true;
                     }
                 }
                 let x_dip = state.px_to_dip(x);
@@ -1799,7 +1908,13 @@ unsafe extern "system" fn capture_wnd_proc(
                     DragMode::DrawingStroke => {
                         if let Some(last) = state.ann.strokes.last_mut() {
                             if last.kind == ToolKind::Brush {
-                                last.points.push((x, y));
+                                // 过滤 <2px 的冗余微抖点，防止画笔堆积数千顶点拖慢重绘
+                                let push = last.points.last().is_none_or(|&(lx, ly)| {
+                                    (x - lx).abs() + (y - ly).abs() >= 2
+                                });
+                                if push {
+                                    last.points.push((x, y));
+                                }
                             } else if last.points.len() >= 2 {
                                 if let Some(p) = last.points.last_mut() {
                                     *p = (x, y);
@@ -1837,24 +1952,19 @@ unsafe extern "system" fn capture_wnd_proc(
                     && old_sel.top == state.sel_rect.top
                     && old_sel.right == state.sel_rect.right
                     && old_sel.bottom == state.sel_rect.bottom;
-                if matches!(state.drag_mode, DragMode::None)
-                    && !state.has_sel
-                    && sel_same
+                // 全部鼠标移动场景统一走自适应喘息节流，物理杜绝高回报率鼠标引发假死
+                let can_partial = !erased
                     && state.have_frame
-                {
-                    // 仅十字准星 + 放大镜随鼠标移动：局部重绘，并限制到约 60fps
-                    let _ = old_cur;
-                    state.partial = true;
-                    if state.last_paint.elapsed().as_millis() >= 16 {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    } else if !state.timer_pending {
-                        state.timer_pending = true;
-                        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 77, 16, None);
-                    }
-                } else {
-                    state.dirty.clear();
-                    state.partial = false;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    && ((matches!(state.drag_mode, DragMode::None) && !state.has_sel && sel_same)
+                        || (matches!(state.drag_mode, DragMode::Selecting)
+                            && state.has_sel
+                            && state.painted_has_sel
+                            && state.painted_selecting));
+                let need_sync = state.request_paint(can_partial);
+                // 释放 &mut CaptureState 借用后再同步 UpdateWindow，避免重入 WM_PAINT 造成别名借用
+                let _ = state;
+                if need_sync {
+                    let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -1930,7 +2040,7 @@ unsafe extern "system" fn capture_wnd_proc(
                     state.sel_rect = state.normalized_sel();
                 }
                 state.drag_mode = DragMode::None;
-                { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                state.request_paint_now();
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1941,6 +2051,9 @@ unsafe extern "system" fn capture_wnd_proc(
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                if state.timer_pending {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 77);
+                }
                 let host = state.host_hwnd;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
@@ -2862,16 +2975,15 @@ fn draw_stroke_d2d(
             c.fill_polygon(&poly, col);
         }
         ToolKind::Brush if s.points.len() >= 2 => {
-            for seg in s.points.windows(2) {
-                c.draw_line(
-                    (seg[0].0 - ox) as f32 / scale,
-                    (seg[0].1 - oy) as f32 / scale,
-                    (seg[1].0 - ox) as f32 / scale,
-                    (seg[1].1 - oy) as f32 / scale,
-                    sw,
-                    col,
-                );
-            }
+            let pts: Vec<D2D_POINT_2F> = s
+                .points
+                .iter()
+                .map(|&(px, py)| D2D_POINT_2F {
+                    x: (px - ox) as f32 / scale,
+                    y: (py - oy) as f32 / scale,
+                })
+                .collect();
+            c.draw_polyline(&pts, sw, col);
         }
         ToolKind::Spotlight if s.points.len() >= 2 => {
             // 聚光灯高亮框本体已在 fill_spotlight_mask 挖空，这里仅描一圈克制的细亮白边框
@@ -2896,37 +3008,84 @@ fn draw_stroke_d2d(
             let rx = x0.max(x1).clamp(0, vw - 1);
             let ty = y0.min(y1).clamp(0, vh - 1);
             let by = y0.max(y1).clamp(0, vh - 1);
+            if rx <= lx || by <= ty {
+                return;
+            }
             let block = match s.thickness {
                 1..=2 => 6i32,
                 3..=4 => 10i32,
                 _ => 16i32,
             };
-            let mut y = ty;
-            while y < by {
-                let mut x = lx;
-                let ny = (y + block).min(by);
-                while x < rx {
-                    let nx = (x + block).min(rx);
-                    let (r, g, b) = magnifier::sample_rgb(
-                        screen_bgra,
-                        vw,
-                        vh,
-                        (x + nx) / 2,
-                        (y + ny) / 2,
-                    );
-                    let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                    c.fill_rect(
-                        rect(
-                            (x - ox) as f32 / scale,
-                            (y - oy) as f32 / scale,
-                            (nx - ox) as f32 / scale,
-                            (ny - oy) as f32 / scale,
-                        ),
-                        rgb(hex),
-                    );
-                    x = nx;
+            // 生成低分辨率小位图 + 单次最近邻 DrawBitmap，大面积马赛克告别数万次 fill_rect 卡死
+            let gw = ((rx - lx + block - 1) / block).max(1);
+            let gh = ((by - ty + block - 1) / block).max(1);
+            let mut grid = vec![255u8; (gw * gh * 4) as usize];
+            for gy in 0..gh {
+                let sy0 = ty + gy * block;
+                let sy1 = (sy0 + block).min(by);
+                let cy = (sy0 + sy1) / 2;
+                for gx in 0..gw {
+                    let sx0 = lx + gx * block;
+                    let sx1 = (sx0 + block).min(rx);
+                    let cx = (sx0 + sx1) / 2;
+                    let (r, g, b) = magnifier::sample_rgb(screen_bgra, vw, vh, cx, cy);
+                    let i = ((gy * gw + gx) * 4) as usize;
+                    grid[i] = b;
+                    grid[i + 1] = g;
+                    grid[i + 2] = r;
+                    grid[i + 3] = 255;
                 }
-                y = ny;
+            }
+            let dst = rect(
+                (lx - ox) as f32 / scale,
+                (ty - oy) as f32 / scale,
+                (rx - ox) as f32 / scale,
+                (by - oy) as f32 / scale,
+            );
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp_opt = unsafe {
+                c.rt.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: gw as u32,
+                        height: gh as u32,
+                    },
+                    Some(grid.as_ptr() as *const _),
+                    (gw * 4) as u32,
+                    &props,
+                )
+                .ok()
+            };
+            if let Some(bmp) = bmp_opt {
+                c.draw_bitmap_nearest(&bmp, dst, rect(0.0, 0.0, gw as f32, gh as f32));
+            } else {
+                for gy in 0..gh {
+                    let sy0 = ty + gy * block;
+                    let sy1 = (sy0 + block).min(by);
+                    for gx in 0..gw {
+                        let sx0 = lx + gx * block;
+                        let sx1 = (sx0 + block).min(rx);
+                        let i = ((gy * gw + gx) * 4) as usize;
+                        let hex = ((grid[i + 2] as u32) << 16)
+                            | ((grid[i + 1] as u32) << 8)
+                            | (grid[i] as u32);
+                        c.fill_rect_aliased(
+                            rect(
+                                (sx0 - ox) as f32 / scale,
+                                (sy0 - oy) as f32 / scale,
+                                (sx1 - ox) as f32 / scale,
+                                (sy1 - oy) as f32 / scale,
+                            ),
+                            rgb(hex),
+                        );
+                    }
+                }
             }
         }
         ToolKind::Text => {
@@ -2993,6 +3152,40 @@ fn draw_stroke_d2d(
     }
 }
 
+/// 计算放大镜 HUD 精确包围盒（DIP），绘制与局部脏区裁剪共用同一来源以防残影
+#[inline]
+fn magnifier_rect_dip(cx_px: i32, cy_px: i32, scale: f32, w_dip: f32, h_dip: f32) -> D2D_RECT_F {
+    let hud_w = 11.0 * 14.0;
+    let hud_h = 7.0 * 14.0 + 52.0;
+    let cur_x = cx_px as f32 / scale;
+    let cur_y = cy_px as f32 / scale;
+    let x0 = if cur_x + 20.0 + hud_w <= w_dip - 8.0 {
+        cur_x + 20.0
+    } else {
+        (cur_x - hud_w - 20.0).max(8.0)
+    };
+    let y0 = if cur_y + 20.0 + hud_h <= h_dip - 8.0 {
+        cur_y + 20.0
+    } else {
+        (cur_y - hud_h - 20.0).max(8.0)
+    };
+    rect(x0, y0, x0 + hud_w, y0 + hud_h)
+}
+
+/// 计算选区左上角尺寸胶囊矩形（DIP）
+fn sel_pill_rect_dip(sel: RECT, purpose: CapturePurpose, has_sel: bool, scale: f32, w_dip: f32) -> D2D_RECT_F {
+    let sel_l = sel.left as f32 / scale;
+    let sel_t = sel.top as f32 / scale;
+    let pill_y = if sel_t >= 28.0 { sel_t - 24.0 } else { sel_t + 6.0 };
+    let pill_w = if purpose == CapturePurpose::RecordPick && !has_sel {
+        268.0
+    } else {
+        200.0
+    };
+    let px = sel_l.clamp(6.0, (w_dip - pill_w - 6.0).max(6.0));
+    rect(px - 2.0, pill_y - 2.0, px + pill_w + 2.0, pill_y + 22.0)
+}
+
 /// 专业 11×7 像素网格放大镜 + 实时 HEX/RGB 取色卡片
 #[allow(clippy::too_many_arguments)]
 fn draw_magnifier_hud(
@@ -3006,50 +3199,67 @@ fn draw_magnifier_hud(
     w_dip: f32,
     h_dip: f32,
     pal: &Palette,
+    mag_bmp: Option<&ID2D1Bitmap>,
+    mag_buf: &mut [u8; 11 * 7 * 4],
 ) {
     let cols = 11i32;
     let rows = 7i32;
     let cell = 14.0f32;
     let hud_w = cols as f32 * cell;
     let grid_h = rows as f32 * cell;
-    let info_h = 52.0f32;
-    let hud_h = grid_h + info_h;
 
-    let cur_x = cx_px as f32 / scale;
-    let cur_y = cy_px as f32 / scale;
-    let x0 = if cur_x + 20.0 + hud_w <= w_dip - 8.0 {
-        cur_x + 20.0
-    } else {
-        (cur_x - hud_w - 20.0).max(8.0)
-    };
-    let y0 = if cur_y + 20.0 + hud_h <= h_dip - 8.0 {
-        cur_y + 20.0
-    } else {
-        (cur_y - hud_h - 20.0).max(8.0)
-    };
-
-    let card = rect(x0, y0, x0 + hud_w, y0 + hud_h);
+    let card = magnifier_rect_dip(cx_px, cy_px, scale, w_dip, h_dip);
+    let x0 = card.left;
+    let y0 = card.top;
     c.fill_rounded_rect(card, 8.0, rgba(0x18181B, 0.94));
 
     let half_c = cols / 2;
     let half_r = rows / 2;
-    for ry in 0..rows {
-        for rx in 0..cols {
-            let (r, g, b) = magnifier::sample_rgb(
-                bgra,
-                vw,
-                vh,
-                cx_px + rx - half_c,
-                cy_px + ry - half_r,
-            );
-            let pr = rect(
-                x0 + rx as f32 * cell,
-                y0 + ry as f32 * cell,
-                x0 + (rx + 1) as f32 * cell,
-                y0 + (ry + 1) as f32 * cell,
-            );
-            let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-            c.fill_rect(pr, rgb(hex));
+    if let Some(bmp) = mag_bmp {
+        // 单次 CopyFromMemory + 最近邻 DrawBitmap 替代 77 次 fill_rect
+        for ry in 0..rows {
+            for rx in 0..cols {
+                let (r, g, b) = magnifier::sample_rgb(
+                    bgra,
+                    vw,
+                    vh,
+                    cx_px + rx - half_c,
+                    cy_px + ry - half_r,
+                );
+                let i = ((ry * cols + rx) * 4) as usize;
+                mag_buf[i] = b;
+                mag_buf[i + 1] = g;
+                mag_buf[i + 2] = r;
+                mag_buf[i + 3] = 255;
+            }
+        }
+        unsafe {
+            let _ = bmp.CopyFromMemory(None, mag_buf.as_ptr() as *const _, (cols * 4) as u32);
+        }
+        c.draw_bitmap_nearest(
+            bmp,
+            rect(x0, y0, x0 + hud_w, y0 + grid_h),
+            rect(0.0, 0.0, cols as f32, rows as f32),
+        );
+    } else {
+        for ry in 0..rows {
+            for rx in 0..cols {
+                let (r, g, b) = magnifier::sample_rgb(
+                    bgra,
+                    vw,
+                    vh,
+                    cx_px + rx - half_c,
+                    cy_px + ry - half_r,
+                );
+                let pr = rect(
+                    x0 + rx as f32 * cell,
+                    y0 + ry as f32 * cell,
+                    x0 + (rx + 1) as f32 * cell,
+                    y0 + (ry + 1) as f32 * cell,
+                );
+                let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                c.fill_rect_aliased(pr, rgb(hex));
+            }
         }
     }
 
@@ -3125,4 +3335,33 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
 #[inline]
 fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+#[inline]
+fn clamp_rect(r: D2D_RECT_F, w_dip: f32, h_dip: f32) -> D2D_RECT_F {
+    let left = r.left.clamp(0.0, w_dip);
+    let top = r.top.clamp(0.0, h_dip);
+    let right = r.right.clamp(left, w_dip);
+    let bottom = r.bottom.clamp(top, h_dip);
+    D2D_RECT_F { left, top, right, bottom }
+}
+
+#[inline]
+fn pad_rect(r: D2D_RECT_F, pad: f32, w_dip: f32, h_dip: f32) -> D2D_RECT_F {
+    clamp_rect(rect(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad), w_dip, h_dip)
+}
+
+#[inline]
+fn union_rect(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
+    rect(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
+}
+
+#[inline]
+fn rects_intersect(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }

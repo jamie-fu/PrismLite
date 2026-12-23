@@ -5,18 +5,21 @@ use crate::core::theme::Palette;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMBINE_MODE_EXCLUDE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
-    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext,
+    ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::Win32::Graphics::DirectWrite::{
@@ -41,6 +44,7 @@ pub struct D2dCanvas {
     pub rt: ID2D1RenderTarget,
     hwnd_rt: Option<ID2D1HwndRenderTarget>,
     pub brush: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
     // 常用字体格式（纯 Windows 原生 Microsoft YaHei UI / Consolas，零字体打包体积）
     pub font_brand: IDWriteTextFormat,
     pub font_title: IDWriteTextFormat,
@@ -81,7 +85,8 @@ impl D2dCanvas {
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
                 pixelSize: D2D_SIZE_U { width, height },
-                presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+                presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS
+                    | D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
 
             let hwnd_rt = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
@@ -125,6 +130,19 @@ impl D2dCanvas {
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
             let brush = rt.CreateSolidColorBrush(&Palette::LIGHT.text_primary, None)?;
+            let round_stroke = factory
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        miterLimit: 2.0,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .ok();
 
             let font_brand = make_format(
                 &dwrite,
@@ -194,6 +212,7 @@ impl D2dCanvas {
                 rt,
                 hwnd_rt,
                 brush,
+                round_stroke,
                 font_brand,
                 font_title,
                 font_nav,
@@ -266,6 +285,29 @@ impl D2dCanvas {
         unsafe {
             self.brush.SetColor(&color);
             self.rt.FillRectangle(&rect, &self.brush);
+        }
+    }
+
+    /// 像素对齐矩形快填（关闭逐图元抗锯齿，适合大面积暗幕/色块，完后恢复高质量抗锯齿）
+    pub fn fill_rect_aliased(&self, rect: D2D_RECT_F, color: D2D1_COLOR_F) {
+        unsafe {
+            self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.brush.SetColor(&color);
+            self.rt.FillRectangle(&rect, &self.brush);
+            self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    /// 点对点最近邻绘制位图子区域（专供截图局部脏区恢复与 11×7 放大镜位图）
+    pub fn draw_bitmap_nearest(&self, bmp: &ID2D1Bitmap, dst: D2D_RECT_F, src: D2D_RECT_F) {
+        unsafe {
+            self.rt.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&src),
+            );
         }
     }
 
@@ -422,6 +464,29 @@ impl D2dCanvas {
                 stroke_width,
                 None,
             );
+        }
+    }
+
+    /// 一次性提交整条圆角圆头折线（画笔涂鸦专供，比逐段 DrawLine 快 10 倍以上且无断节）
+    pub fn draw_polyline(&self, pts: &[D2D_POINT_2F], stroke_width: f32, color: D2D1_COLOR_F) {
+        if pts.len() < 2 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.brush.SetColor(&color);
+                self.rt
+                    .DrawGeometry(&geo, &self.brush, stroke_width, self.round_stroke.as_ref());
+            }
         }
     }
 

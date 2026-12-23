@@ -238,17 +238,18 @@ fn rasterize_prism_bgra(size: u32) -> Vec<u8> {
                     let mut sb = 0.0f32;
                     let mut sa = 0.0f32;
 
-                    // 主翼填充曜石炭黑 #27272A，次翼填充冷钛银灰 #A1A1AA（浅/深色任务栏与标题栏均清晰锐利）
+                    // 先画主叶片 #2563EB (37, 99, 235)
                     if point_in_polygon(fx, fy, blade1) {
-                        sr = 39.0;
-                        sg = 39.0;
-                        sb = 42.0;
+                        sr = 37.0;
+                        sg = 99.0;
+                        sb = 235.0;
                         sa = 1.0;
                     }
+                    // 再画次叶片 #38BDF8 (56, 189, 248)
                     if point_in_polygon(fx, fy, blade2) {
-                        sr = 161.0;
-                        sg = 161.0;
-                        sb = 170.0;
+                        sr = 56.0;
+                        sg = 189.0;
+                        sb = 248.0;
                         sa = 1.0;
                     }
 

@@ -55,12 +55,42 @@ pub fn recognize_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<OcrResult>
 /// 仅调用 Windows 原生 WinRT OCR（作为未放置 PP-OCR 模型时的无依赖兜底）
 pub fn recognize_bgra_winrt(width: u32, height: u32, bgra: &[u8]) -> Result<OcrResult> {
     let engine = create_best_ocr_engine()?;
+    let is_dark = estimate_is_dark(width, height, bgra);
 
-    // 1. 优先使用增强预处理图（自动识别暗底反相 + 对比度拉伸 + 双线性放大 + 纯白留边）
-    let (scale, pad, eff_w, eff_h, pre_buf) = preprocess_for_ocr(width, height, bgra);
-    let mut res = run_engine_once(&engine, width, height, eff_w, eff_h, scale, pad, &pre_buf)?;
+    let mut res = if is_dark {
+        // 暗色主题/代码图：优先用反相 + 对比度拉伸 + 放大增强图（白底黑字最稳）
+        let (scale, pad, eff_w, eff_h, pre_buf) = preprocess_for_ocr(width, height, bgra);
+        let enhanced = run_engine_once(&engine, width, height, eff_w, eff_h, scale, pad, &pre_buf)?;
+        if enhanced.full_text.trim().is_empty() {
+            let src_len = (width * height * 4) as usize;
+            run_engine_once(&engine, width, height, width, height, 1.0, 0.0, &bgra[..src_len])?
+        } else {
+            enhanced
+        }
+    } else {
+        // 亮底图（网页/聊天/文档中文截图）：先用「零插值、零拉伸、仅补白边」的清晰原图，
+        // 避免对比度拉伸与双线性放大把汉字笔画拉软误识为日文假名或异体字
+        let (pad, eff_w, eff_h, padded) = pad_original_bgra(width, height, bgra, 16);
+        let direct = run_engine_once(&engine, width, height, eff_w, eff_h, 1.0, pad, &padded)?;
+        let direct_bad = direct.full_text.trim().is_empty() || has_suspicious_kana(&direct.full_text);
+        if direct_bad {
+            let (scale, epad, ew, eh, pre_buf) = preprocess_for_ocr(width, height, bgra);
+            let enhanced = run_engine_once(&engine, width, height, ew, eh, scale, epad, &pre_buf)?;
+            if direct.full_text.trim().is_empty()
+                || (!enhanced.full_text.trim().is_empty()
+                    && !has_suspicious_kana(&enhanced.full_text)
+                    && has_suspicious_kana(&direct.full_text))
+            {
+                enhanced
+            } else {
+                direct
+            }
+        } else {
+            direct
+        }
+    };
 
-    // 2. 若预处理未检出任何文字（如极少数特殊纹理图），回退原图再试一次兜底
+    // 最终兜底：防止极小图补边后反而空结果
     if res.full_text.trim().is_empty() {
         let src_len = (width * height * 4) as usize;
         res = run_engine_once(&engine, width, height, width, height, 1.0, 0.0, &bgra[..src_len])?;
@@ -68,6 +98,55 @@ pub fn recognize_bgra_winrt(width: u32, height: u32, bgra: &[u8]) -> Result<OcrR
 
     drop(engine);
     Ok(res)
+}
+
+fn estimate_is_dark(width: u32, height: u32, bgra: &[u8]) -> bool {
+    let sw = width as usize;
+    let sh = height as usize;
+    let mut border_sum = 0u64;
+    let mut border_cnt = 0u64;
+    for y in 0..sh {
+        let on_y_edge = y < 4 || y + 4 >= sh;
+        for x in 0..sw {
+            if !on_y_edge && x >= 4 && x + 4 < sw {
+                continue;
+            }
+            let si = (y * sw + x) * 4;
+            let b = bgra[si] as u32;
+            let g = bgra[si + 1] as u32;
+            let r = bgra[si + 2] as u32;
+            let lum = ((r * 299 + g * 587 + b * 114 + 500) / 1000).min(255) as u64;
+            border_sum += lum;
+            border_cnt += 1;
+        }
+    }
+    border_cnt > 0 && (border_sum / border_cnt) < 128
+}
+
+/// 仅给亮底原图四周补一圈浅白边距并规范 Alpha=255，完全保留原始清晰汉字笔画
+fn pad_original_bgra(width: u32, height: u32, bgra: &[u8], pad: u32) -> (f32, u32, u32, Vec<u8>) {
+    let sw = width as usize;
+    let sh = height as usize;
+    let pd = pad as usize;
+    let eff_w = width + pad * 2;
+    let eff_h = height + pad * 2;
+    let dw = eff_w as usize;
+    let mut out = vec![255u8; (eff_w * eff_h * 4) as usize];
+    for sy in 0..sh {
+        let s_row = sy * sw * 4;
+        let d_row = (pd + sy) * dw * 4 + pd * 4;
+        out[d_row..d_row + sw * 4].copy_from_slice(&bgra[s_row..s_row + sw * 4]);
+        for x in 0..sw {
+            out[d_row + x * 4 + 3] = 255;
+        }
+    }
+    (pad as f32, eff_w, eff_h, out)
+}
+
+/// 判断识别结果中是否混入了异常的日文假名（简体中文图被误判成日文时常见）
+fn has_suspicious_kana(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{3040}'..='\u{309F}').contains(&c) || ('\u{30A0}'..='\u{30FF}').contains(&c))
 }
 
 fn run_engine_once(
@@ -398,6 +477,24 @@ fn merge_words_into_lines(
 }
 
 fn create_best_ocr_engine() -> Result<OcrEngine> {
+    // 优先明确选择简体中文引擎，避免系统装有多语种包（如 ja-JP）时被错选成日文识别
+    if let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() {
+        let count = langs.Size().unwrap_or(0);
+        for target in ["zh-Hans-CN", "zh-Hans", "zh-CN", "zh"] {
+            for i in 0..count {
+                if let Ok(lang) = langs.GetAt(i) {
+                    let tag = lang.LanguageTag().map(|h| h.to_string()).unwrap_or_default();
+                    if tag.eq_ignore_ascii_case(target)
+                        || (target == "zh" && tag.to_ascii_lowercase().starts_with("zh"))
+                    {
+                        if let Ok(e) = OcrEngine::TryCreateFromLanguage(&lang) {
+                            return Ok(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Ok(e) = OcrEngine::TryCreateFromUserProfileLanguages() {
         return Ok(e);
     }
