@@ -47,9 +47,6 @@ pub const WM_APP_CLIP_POPUP_CLOSED: u32 = WM_APP + 13;
 pub const WM_APP_EYECARE_ACTION: u32 = WM_APP + 20;
 /// 自定义消息：设置窗手动预览护眼预告卡(1)、20s遮罩(2)、日落渐暖体验(3)
 pub const WM_APP_PREVIEW_EYECARE: u32 = WM_APP + 21;
-/// 自定义消息：M4 极速找文件关闭与路径联动剪切板
-pub const WM_APP_SEARCH_CLOSED: u32 = WM_APP + 30;
-pub const WM_APP_SEARCH_COPY_PATH: u32 = WM_APP + 31;
 /// 自定义消息：M5 截图结果与关闭
 pub const WM_APP_CAPTURE_CLOSED: u32 = WM_APP + 40;
 pub const WM_APP_CAPTURE_RESULT: u32 = WM_APP + 41;
@@ -59,7 +56,7 @@ pub const WM_APP_OCR_CLOSED: u32 = WM_APP + 50;
 pub const WM_APP_OCR_COPY_TEXT: u32 = WM_APP + 51;
 pub const WM_APP_OCR_READY: u32 = WM_APP + 52;
 /// 自定义消息：后台检查更新完成
-pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 60;
+pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 62;
 /// 自定义消息：任意文本框输入即译（Alt+T 或连按 3 次空格）
 pub const WM_APP_INPUT_TRANSLATE: u32 = WM_APP + 53;
 /// 自定义消息：控制面板「快捷翻译」页面内异步翻译结果回传

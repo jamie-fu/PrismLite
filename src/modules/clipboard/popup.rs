@@ -5,29 +5,37 @@
 use crate::core::lifecycle::{WM_APP_CLIP_POPUP_ACTION, WM_APP_CLIP_POPUP_CLOSED};
 use crate::core::theme::{Palette, apply_window_chrome, resolve_palette, rgb};
 use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, D2dCanvas, VALIGN_CENTER};
+use crate::gfx::wic;
 use crate::modules::clipboard::ring5::{ClipEntry, ClipPayload, ClipboardRing5};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_PROPERTIES, ID2D1Bitmap};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_NUMPAD1, VK_NUMPAD5, VK_RETURN, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_NUMPAD1, VK_NUMPAD8, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, HCURSOR, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    SM_CYSCREEN, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCDESTROY,
     WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 const POPUP_CLASS: PCWSTR = w!("SnowAirLite_ClipPopup5_v1");
-const POPUP_W_DIP: f32 = 344.0;
+const POPUP_W_DIP: f32 = 408.0;
 const ROW_H_DIP: f32 = 44.0;
 const HEADER_H_DIP: f32 = 32.0;
 
@@ -42,6 +50,7 @@ struct DisplayRow {
     title: String,
     tag: &'static str,
     color_swatch: Option<u32>,
+    thumb_file: Option<String>,
     pinned: bool,
 }
 
@@ -51,6 +60,8 @@ struct ClipPopupState {
     prev_fg: HWND,
     activate_mode: bool,
     canvas: Option<D2dCanvas>,
+    cache_dir: PathBuf,
+    thumbs: HashMap<String, Option<ID2D1Bitmap>>,
     dpi: f32,
     theme_mode: String,
     capacity: usize,
@@ -59,6 +70,13 @@ struct ClipPopupState {
     hover_idx: Option<usize>,
     cur_arrow: HCURSOR,
     cur_hand: HCURSOR,
+}
+
+impl Drop for ClipPopupState {
+    fn drop(&mut self) {
+        self.thumbs.clear();
+        self.canvas = None;
+    }
 }
 
 impl ClipPopupState {
@@ -70,6 +88,40 @@ impl ClipPopupState {
         px as f32 * 96.0 / self.dpi.max(96.0)
     }
 
+    fn ensure_thumbs(&mut self) {
+        let Some(c) = &self.canvas else { return };
+        for row in &self.rows {
+            let Some(file) = &row.thumb_file else { continue };
+            if self.thumbs.contains_key(file) {
+                continue;
+            }
+            let path = self.cache_dir.join(file);
+            let bmp = wic::load_png_to_bgra(&path).ok().and_then(|(w, h, bgra)| {
+                if w == 0 || h == 0 || bgra.len() < (w * h * 4) as usize {
+                    return None;
+                }
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                unsafe {
+                    c.rt.CreateBitmap(
+                        D2D_SIZE_U { width: w, height: h },
+                        Some(bgra.as_ptr() as *const _),
+                        w * 4,
+                        &props,
+                    )
+                    .ok()
+                }
+            });
+            self.thumbs.insert(file.clone(), bmp);
+        }
+    }
+
     fn paint(&mut self) {
         let pal = self.palette();
         if self.canvas.is_none() {
@@ -77,6 +129,7 @@ impl ClipPopupState {
                 self.canvas = Some(c);
             }
         }
+        self.ensure_thumbs();
         let Some(c) = &self.canvas else { return };
 
         let h = HEADER_H_DIP + (self.rows.len().max(1) as f32) * ROW_H_DIP + 10.0;
@@ -148,48 +201,80 @@ impl ClipPopupState {
                     VALIGN_CENTER,
                 );
 
-                // 色块或类型标签
+                // 色块或图片迷你缩略图
                 let mut text_left = badge.right + 8.0;
                 if let Some(argb) = row.color_swatch {
                     let sw = rect(text_left, row_r.top + 12.0, text_left + 14.0, row_r.top + 26.0);
                     c.fill_rounded_rect(sw, 3.0, rgb(argb & 0x00FF_FFFF));
                     c.stroke_rounded_rect(sw, 3.0, 1.0, pal.control_border);
                     text_left += 20.0;
+                } else if let Some(file) = &row.thumb_file {
+                    if let Some(Some(bmp)) = self.thumbs.get(file) {
+                        let box_r = rect(text_left, row_r.top + 5.0, text_left + 38.0, row_r.bottom - 5.0);
+                        c.fill_rounded_rect(box_r, 4.0, pal.control_bg);
+                        let sz = unsafe { bmp.GetPixelSize() };
+                        if sz.width > 0 && sz.height > 0 {
+                            let bw = box_r.right - box_r.left - 2.0;
+                            let bh = box_r.bottom - box_r.top - 2.0;
+                            let scale = (bw / sz.width as f32).min(bh / sz.height as f32);
+                            let dw = sz.width as f32 * scale;
+                            let dh = sz.height as f32 * scale;
+                            let dx = box_r.left + 1.0 + (bw - dw) * 0.5;
+                            let dy = box_r.top + 1.0 + (bh - dh) * 0.5;
+                            let dst = rect(dx, dy, dx + dw, dy + dh);
+                            let src = rect(0.0, 0.0, sz.width as f32, sz.height as f32);
+                            c.draw_bitmap_scaled(bmp, dst, src, false);
+                        }
+                        c.stroke_rounded_rect(box_r, 4.0, 1.0, pal.control_border);
+                        text_left += 46.0;
+                    }
                 }
 
+                // 连按模式不抢焦点且松手即关，隐藏不可点击的置顶/删除按钮以留出更多正文宽度
+                let text_right = if self.activate_mode {
+                    row_r.right - 104.0
+                } else {
+                    row_r.right - 52.0
+                };
                 c.draw_text(
                     &row.title,
-                    &c.font_body,
-                    rect(text_left, row_r.top + 2.0, row_r.right - 104.0, row_r.bottom - 2.0),
+                    &c.font_body_ellipsis,
+                    rect(text_left, row_r.top + 2.0, text_right, row_r.bottom - 2.0),
                     pal.text_primary,
                     ALIGN_LEFT,
                     VALIGN_CENTER,
                 );
 
-                // 右侧置顶 + 删除按钮 + 类型小标签
-                let tag_r = rect(row_r.right - 96.0, row_r.top + 10.0, row_r.right - 62.0, row_r.top + 28.0);
-                c.fill_rounded_rect(tag_r, 4.0, pal.control_bg);
-                c.draw_text(row.tag, &c.font_small, tag_r, pal.text_muted, ALIGN_CENTER, VALIGN_CENTER);
+                // 右侧类型小标签（管理模式同时展示置顶与删除按钮）
+                if self.activate_mode {
+                    let tag_r = rect(row_r.right - 96.0, row_r.top + 10.0, row_r.right - 62.0, row_r.top + 28.0);
+                    c.fill_rounded_rect(tag_r, 4.0, pal.control_bg);
+                    c.draw_text(row.tag, &c.font_small, tag_r, pal.text_muted, ALIGN_CENTER, VALIGN_CENTER);
 
-                let pin_r = rect(row_r.right - 56.0, row_r.top + 8.0, row_r.right - 32.0, row_r.top + 30.0);
-                c.draw_text(
-                    if row.pinned { "★" } else { "☆" },
-                    &c.font_body,
-                    pin_r,
-                    if row.pinned { pal.amber } else { pal.text_muted },
-                    ALIGN_CENTER,
-                    VALIGN_CENTER,
-                );
+                    let pin_r = rect(row_r.right - 56.0, row_r.top + 8.0, row_r.right - 32.0, row_r.top + 30.0);
+                    c.draw_text(
+                        if row.pinned { "★" } else { "☆" },
+                        &c.font_body,
+                        pin_r,
+                        if row.pinned { pal.amber } else { pal.text_muted },
+                        ALIGN_CENTER,
+                        VALIGN_CENTER,
+                    );
 
-                let del_r = rect(row_r.right - 28.0, row_r.top + 8.0, row_r.right - 6.0, row_r.top + 30.0);
-                c.draw_text(
-                    "×",
-                    &c.font_body,
-                    del_r,
-                    pal.text_muted,
-                    ALIGN_CENTER,
-                    VALIGN_CENTER,
-                );
+                    let del_r = rect(row_r.right - 28.0, row_r.top + 8.0, row_r.right - 6.0, row_r.top + 30.0);
+                    c.draw_text(
+                        "×",
+                        &c.font_body,
+                        del_r,
+                        pal.text_muted,
+                        ALIGN_CENTER,
+                        VALIGN_CENTER,
+                    );
+                } else {
+                    let tag_r = rect(row_r.right - 44.0, row_r.top + 10.0, row_r.right - 10.0, row_r.top + 28.0);
+                    c.fill_rounded_rect(tag_r, 4.0, pal.control_bg);
+                    c.draw_text(row.tag, &c.font_small, tag_r, pal.text_muted, ALIGN_CENTER, VALIGN_CENTER);
+                }
             }
         }
 
@@ -204,6 +289,7 @@ pub fn show_or_update(
     host_hwnd: HWND,
     current: &mut Option<HWND>,
     entries: &[ClipEntry],
+    cache_dir: &Path,
     capacity: usize,
     active_idx: usize,
     theme_mode: &str,
@@ -224,6 +310,10 @@ pub fn show_or_update(
                 ClipPayload::Color { argb, .. } => Some(argb),
                 _ => None,
             },
+            thumb_file: match &e.payload {
+                ClipPayload::Image { cache_file, .. } => Some(cache_file.clone()),
+                _ => None,
+            },
             pinned: e.pinned,
         })
         .collect();
@@ -233,10 +323,33 @@ pub fn show_or_update(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ClipPopupState;
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                let old_len = st.rows.len().max(1);
                 st.rows = rows;
+                st.cache_dir = cache_dir.to_path_buf();
                 st.capacity = capacity;
                 st.active_idx = active_idx.min(st.rows.len().saturating_sub(1));
                 st.theme_mode = theme_mode.to_string();
+                st.activate_mode = activate;
+                st.thumbs.retain(|k, _| {
+                    st.rows
+                        .iter()
+                        .any(|r| r.thumb_file.as_deref() == Some(k.as_str()))
+                });
+                let new_len = st.rows.len().max(1);
+                if new_len != old_len {
+                    let h_dip = HEADER_H_DIP + (new_len as f32) * ROW_H_DIP + 10.0;
+                    let w_px = (POPUP_W_DIP * st.dpi / 96.0).round() as i32;
+                    let h_px = (h_dip * st.dpi / 96.0).round() as i32;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        w_px,
+                        h_px,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return;
             }
@@ -268,6 +381,8 @@ pub fn show_or_update(
             prev_fg,
             activate_mode: activate,
             canvas: None,
+            cache_dir: cache_dir.to_path_buf(),
+            thumbs: HashMap::new(),
             dpi: 96.0,
             theme_mode: theme_mode.to_string(),
             capacity,
@@ -413,9 +528,9 @@ unsafe extern "system" fn popup_wnd_proc(
                             LPARAM(0),
                         );
                     } else {
-                        let num_idx = if (0x31..=0x35).contains(&vk) {
+                        let num_idx = if (0x31..=0x38).contains(&vk) {
                             Some((vk - 0x31) as usize)
-                        } else if (VK_NUMPAD1.0..=VK_NUMPAD5.0).contains(&vk) {
+                        } else if (VK_NUMPAD1.0..=VK_NUMPAD8.0).contains(&vk) {
                             Some((vk - VK_NUMPAD1.0) as usize)
                         } else {
                             None
@@ -476,9 +591,9 @@ unsafe extern "system" fn popup_wnd_proc(
                 if y >= HEADER_H_DIP + 4.0 {
                     let idx = ((y - HEADER_H_DIP - 4.0) / ROW_H_DIP) as usize;
                     if idx < state.rows.len() {
-                        let act = if x >= POPUP_W_DIP - 34.0 {
+                        let act = if state.activate_mode && x >= POPUP_W_DIP - 34.0 {
                             CLIP_ACT_DELETE
-                        } else if x >= POPUP_W_DIP - 64.0 {
+                        } else if state.activate_mode && x >= POPUP_W_DIP - 64.0 {
                             CLIP_ACT_PIN
                         } else {
                             if state.activate_mode && !state.prev_fg.is_invalid() {

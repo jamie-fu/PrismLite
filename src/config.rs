@@ -21,7 +21,6 @@ pub struct HotkeyConfig {
     pub clipboard: String,
     pub translate: String,
     pub input_translate: String,
-    pub search: String,
 }
 
 impl Default for HotkeyConfig {
@@ -32,7 +31,6 @@ impl Default for HotkeyConfig {
             clipboard: "Ctrl+V (连按换条)".to_string(),
             translate: "Alt+C".to_string(),
             input_translate: "Alt+T".to_string(),
-            search: "Alt+Space".to_string(),
         }
     }
 }
@@ -54,12 +52,6 @@ pub struct EyeCareConfig {
     pub sunset_lead_min: u32,
     /// 渐进变暖幅度（默认 400K）
     pub sunset_warm_shift_k: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuickSearchConfig {
-    pub enabled: bool,
-    pub index_mode: String, // "full_ntfs_mft" | "smart_folders"
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +100,6 @@ pub struct AppConfig {
     pub portable_mode: bool,
     pub clipboard_capacity: u32, // 3..=30，默认 5
     pub eye_care: EyeCareConfig,
-    pub quick_search: QuickSearchConfig,
     pub input_translate: InputTranslateConfig,
     pub features: FeaturePrefs,
     pub toolbar: ToolbarConfig,
@@ -137,10 +128,6 @@ impl Default for AppConfig {
                 sunset_cue_enabled: true,
                 sunset_lead_min: 2,
                 sunset_warm_shift_k: 400,
-            },
-            quick_search: QuickSearchConfig {
-                enabled: true,
-                index_mode: "full_ntfs_mft".to_string(),
             },
             input_translate: InputTranslateConfig {
                 enabled: true,
@@ -263,9 +250,6 @@ impl AppConfig {
             if let Some(v) = get_str(hk, "inputTranslate") {
                 cfg.hotkeys.input_translate = v;
             }
-            if let Some(v) = get_str(hk, "search") {
-                cfg.hotkeys.search = v;
-            }
         }
 
         if let Some(v) = get_str(&root, "saveDir") {
@@ -329,17 +313,6 @@ impl AppConfig {
             }
             if let Some(v) = get_u32(ec, "sunsetWarmShiftK") {
                 cfg.eye_care.sunset_warm_shift_k = v.clamp(100, 1500);
-            }
-        }
-
-        if let Some(Value::Object(qs)) = root.get("quickSearch") {
-            if let Some(v) = get_bool(qs, "enabled") {
-                cfg.quick_search.enabled = v;
-            }
-            if let Some(v) = get_str(qs, "indexMode") {
-                if matches!(v.as_str(), "full_ntfs_mft" | "smart_folders") {
-                    cfg.quick_search.index_mode = v;
-                }
             }
         }
 
@@ -426,8 +399,7 @@ impl AppConfig {
                 "    \"record\": {},\n",
                 "    \"clipboard\": {},\n",
                 "    \"translate\": {},\n",
-                "    \"inputTranslate\": {},\n",
-                "    \"search\": {}\n",
+                "    \"inputTranslate\": {}\n",
                 "  }},\n",
                 "  \"saveDir\": {},\n",
                 "  \"launchAtStartup\": {},\n",
@@ -448,10 +420,6 @@ impl AppConfig {
                 "    \"sunsetCueEnabled\": {},\n",
                 "    \"sunsetLeadMin\": {},\n",
                 "    \"sunsetWarmShiftK\": {}\n",
-                "  }},\n",
-                "  \"quickSearch\": {{\n",
-                "    \"enabled\": {},\n",
-                "    \"indexMode\": {}\n",
                 "  }},\n",
                 "  \"inputTranslate\": {{\n",
                 "    \"enabled\": {},\n",
@@ -479,7 +447,6 @@ impl AppConfig {
             json::to_string(&self.hotkeys.clipboard),
             json::to_string(&self.hotkeys.translate),
             json::to_string(&self.hotkeys.input_translate),
-            json::to_string(&self.hotkeys.search),
             json::to_string(&self.save_dir),
             self.launch_at_startup,
             json::to_string(&self.translate_engine),
@@ -498,8 +465,6 @@ impl AppConfig {
             self.eye_care.sunset_cue_enabled,
             self.eye_care.sunset_lead_min,
             self.eye_care.sunset_warm_shift_k,
-            self.quick_search.enabled,
-            json::to_string(&self.quick_search.index_mode),
             self.input_translate.enabled,
             json::to_string(&self.input_translate.target_lang),
             self.input_translate.triple_space_trigger,

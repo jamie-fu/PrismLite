@@ -16,6 +16,7 @@ pub enum ToolKind {
     Ellipse,
     Arrow,
     Brush,
+    Spotlight,
     Mosaic,
     Text,
     Number,
@@ -37,6 +38,7 @@ pub struct Stroke {
 
 pub struct AnnotationStack {
     pub strokes: Vec<Stroke>,
+    pub redo_strokes: Vec<Stroke>,
     pub active_tool: ToolKind,
     pub active_color: u32,
     pub active_thickness: i32,
@@ -49,6 +51,7 @@ impl AnnotationStack {
     pub fn new() -> Self {
         Self {
             strokes: Vec::new(),
+            redo_strokes: Vec::new(),
             active_tool: ToolKind::Select,
             active_color: 0xEF4444, // 醒目朱红
             active_thickness: 3,
@@ -56,6 +59,16 @@ impl AnnotationStack {
             active_italic: false,
             active_font_size: 20,
         }
+    }
+
+    pub fn push_stroke(&mut self, stroke: Stroke) {
+        self.redo_strokes.clear();
+        self.strokes.push(stroke);
+    }
+
+    pub fn clear(&mut self) {
+        self.strokes.clear();
+        self.redo_strokes.clear();
     }
 
     pub fn next_number(&self) -> u32 {
@@ -69,7 +82,15 @@ impl AnnotationStack {
     }
 
     pub fn undo(&mut self) {
-        self.strokes.pop();
+        if let Some(s) = self.strokes.pop() {
+            self.redo_strokes.push(s);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.redo_strokes.pop() {
+            self.strokes.push(s);
+        }
     }
 
     /// 橡皮擦：删除最顶层与点 (x, y) 相交的标注（线条类按距离判定，其余按包围盒），返回是否有删除
@@ -78,6 +99,7 @@ impl AnnotationStack {
         let hit = self.strokes.iter().rposition(|s| stroke_hit(s, x as f32, y as f32, tol));
         if let Some(i) = hit {
             self.strokes.remove(i);
+            self.redo_strokes.clear();
             true
         } else {
             false
@@ -93,6 +115,47 @@ impl AnnotationStack {
         ox: i32,
         oy: i32,
     ) {
+        // 先应用多框叠加聚光灯暗幕：所有高亮框外均匀压暗 48%，框内保持 100% 原始像素
+        let spotlights: Vec<(i32, i32, i32, i32)> = self
+            .strokes
+            .iter()
+            .filter(|s| s.kind == ToolKind::Spotlight && s.points.len() >= 2)
+            .filter_map(|s| {
+                let (x0, y0) = s.points[0];
+                let (x1, y1) = *s.points.last().unwrap();
+                let lx = (x0.min(x1) - ox).clamp(0, w - 1);
+                let rx = (x0.max(x1) - ox).clamp(0, w - 1);
+                let ty = (y0.min(y1) - oy).clamp(0, h - 1);
+                let by = (y0.max(y1) - oy).clamp(0, h - 1);
+                if rx >= lx + 2 && by >= ty + 2 {
+                    Some((lx, ty, rx, by))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !spotlights.is_empty() {
+            for y in 0..h {
+                for x in 0..w {
+                    let lit = spotlights
+                        .iter()
+                        .any(|&(lx, ty, rx, by)| x >= lx && x <= rx && y >= ty && y <= by);
+                    if !lit {
+                        let i = ((y * w + x) * 4) as usize;
+                        if i + 3 < bgra.len() {
+                            bgra[i] = (bgra[i] as u32 * 52 / 100) as u8;
+                            bgra[i + 1] = (bgra[i + 1] as u32 * 52 / 100) as u8;
+                            bgra[i + 2] = (bgra[i + 2] as u32 * 52 / 100) as u8;
+                            bgra[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+            for &(lx, ty, rx, by) in &spotlights {
+                draw_rect_border(bgra, w, h, lx, ty, rx, by, 1, 255, 255, 255);
+            }
+        }
+
         for s in &self.strokes {
             if s.points.is_empty() {
                 continue;
@@ -122,27 +185,42 @@ impl AnnotationStack {
                     draw_ellipse_border(bgra, w, h, lx, ty, rx, by, thick, b, g, r);
                 }
                 ToolKind::Arrow if s.points.len() >= 2 => {
+                    // 兜底软件渲染路径同步使用微信风渐宽燕尾箭头
                     let (x0, y0) = s.points[0];
                     let (x1, y1) = *s.points.last().unwrap();
-                    let ax = x0 - ox;
-                    let ay = y0 - oy;
-                    let bx = x1 - ox;
-                    let by = y1 - oy;
-                    draw_thick_line(bgra, w, h, ax, ay, bx, by, thick, b, g, r);
-                    let dx = (bx - ax) as f32;
-                    let dy = (by - ay) as f32;
-                    let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                    let ux = dx / len;
-                    let uy = dy / len;
-                    let head = 14.0f32;
-                    let wing = 7.0f32;
-                    let p1x = (bx as f32 - ux * head + uy * wing) as i32;
-                    let p1y = (by as f32 - uy * head - ux * wing) as i32;
-                    let p2x = (bx as f32 - ux * head - uy * wing) as i32;
-                    let p2y = (by as f32 - uy * head + ux * wing) as i32;
-                    draw_thick_line(bgra, w, h, bx, by, p1x, p1y, 3, b, g, r);
-                    draw_thick_line(bgra, w, h, bx, by, p2x, p2y, 3, b, g, r);
-                    draw_thick_line(bgra, w, h, p1x, p1y, p2x, p2y, 2, b, g, r);
+                    let ax = (x0 - ox) as f32;
+                    let ay = (y0 - oy) as f32;
+                    let bx = (x1 - ox) as f32;
+                    let by = (y1 - oy) as f32;
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len >= 2.0 {
+                        let ux = dx / len;
+                        let uy = dy / len;
+                        let nx = -uy;
+                        let ny = ux;
+                        let k = match thick {
+                            1..=2 => 0.85f32,
+                            3..=4 => 1.1f32,
+                            _ => 1.45f32,
+                        };
+                        let head_len = (18.0 * k).min(len * 0.52).max(6.0);
+                        let wing_w = head_len * 0.48;
+                        let notch_len = head_len * 0.78;
+                        let neck_w = (thick as f32 * 0.85).max(2.0).min(wing_w * 0.42);
+                        let tail_w = (thick as f32 * 0.28).max(0.75).min(neck_w * 0.55);
+                        let poly = [
+                            (ax + nx * tail_w, ay + ny * tail_w),
+                            (bx - ux * notch_len + nx * neck_w, by - uy * notch_len + ny * neck_w),
+                            (bx - ux * head_len + nx * wing_w, by - uy * head_len + ny * wing_w),
+                            (bx, by),
+                            (bx - ux * head_len - nx * wing_w, by - uy * head_len - ny * wing_w),
+                            (bx - ux * notch_len - nx * neck_w, by - uy * notch_len - ny * neck_w),
+                            (ax - nx * tail_w, ay - ny * tail_w),
+                        ];
+                        fill_polygon_bgra(bgra, w, h, &poly, b, g, r);
+                    }
                 }
                 ToolKind::Brush => {
                     for seg in s.points.windows(2) {
@@ -389,6 +467,55 @@ fn draw_thick_line(
     }
 }
 
+fn fill_polygon_bgra(
+    bgra: &mut [u8],
+    w: i32,
+    h: i32,
+    poly: &[(f32, f32)],
+    b: u8,
+    g: u8,
+    r: u8,
+) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for &(px, py) in poly {
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let lx = (min_x.floor() as i32).clamp(0, w - 1);
+    let rx = (max_x.ceil() as i32).clamp(0, w - 1);
+    let ty = (min_y.floor() as i32).clamp(0, h - 1);
+    let by = (max_y.ceil() as i32).clamp(0, h - 1);
+    for y in ty..=by {
+        let fy = y as f32 + 0.5;
+        for x in lx..=rx {
+            let fx = x as f32 + 0.5;
+            let mut inside = false;
+            let mut j = poly.len() - 1;
+            for i in 0..poly.len() {
+                let (xi, yi) = poly[i];
+                let (xj, yj) = poly[j];
+                if ((yi > fy) != (yj > fy))
+                    && (fx < (xj - xi) * (fy - yi) / (yj - yi) + xi)
+                {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            if inside {
+                set_px(bgra, w, h, x, y, b, g, r);
+            }
+        }
+    }
+}
+
 fn fill_circle_bgra(
     bgra: &mut [u8],
     w: i32,
@@ -453,7 +580,7 @@ fn stroke_hit(s: &Stroke, x: f32, y: f32, tol: f32) -> bool {
         ToolKind::Brush => pts.windows(2).any(|w| dist_seg(x, y, w[0].0, w[0].1, w[1].0, w[1].1) <= tol)
             || (pts.len() == 1 && (x - first.0).hypot(y - first.1) <= tol),
         ToolKind::Arrow => dist_seg(x, y, first.0, first.1, last.0, last.1) <= tol,
-        ToolKind::Rect => {
+        ToolKind::Rect | ToolKind::Spotlight => {
             let (l, r, t, b) = (first.0.min(last.0), first.0.max(last.0), first.1.min(last.1), first.1.max(last.1));
             dist_seg(x, y, l, t, r, t) <= tol
                 || dist_seg(x, y, r, t, r, b) <= tol
@@ -477,5 +604,64 @@ fn stroke_hit(s: &Stroke, x: f32, y: f32, tol: f32) -> bool {
             };
             x >= l - 2.0 && x <= r + 2.0 && y >= t - 2.0 && y <= b + 2.0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_stroke(kind: ToolKind, pts: Vec<(i32, i32)>) -> Stroke {
+        Stroke {
+            kind,
+            color: 0xEF4444,
+            thickness: 3,
+            points: pts,
+            text: String::new(),
+            number: 0,
+            bold: false,
+            italic: false,
+            font_size: 20,
+        }
+    }
+
+    #[test]
+    fn test_undo_redo_stack() {
+        let mut stack = AnnotationStack::new();
+        stack.push_stroke(mk_stroke(ToolKind::Rect, vec![(0, 0), (10, 10)]));
+        stack.push_stroke(mk_stroke(ToolKind::Arrow, vec![(5, 5), (30, 30)]));
+        assert_eq!(stack.strokes.len(), 2);
+        stack.undo();
+        assert_eq!(stack.strokes.len(), 1);
+        assert_eq!(stack.redo_strokes.len(), 1);
+        stack.redo();
+        assert_eq!(stack.strokes.len(), 2);
+        assert!(stack.redo_strokes.is_empty());
+        stack.undo();
+        stack.push_stroke(mk_stroke(ToolKind::Spotlight, vec![(2, 2), (8, 8)]));
+        assert!(stack.redo_strokes.is_empty());
+        stack.clear();
+        assert!(stack.strokes.is_empty());
+        assert!(stack.redo_strokes.is_empty());
+    }
+
+    #[test]
+    fn test_spotlight_multi_cutout_keeps_original_pixels() {
+        let mut stack = AnnotationStack::new();
+        stack.push_stroke(mk_stroke(ToolKind::Spotlight, vec![(2, 2), (5, 5)]));
+        stack.push_stroke(mk_stroke(ToolKind::Spotlight, vec![(7, 7), (9, 9)]));
+        let mut bgra = vec![200u8; 12 * 12 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        stack.composite_onto_bgra(&mut bgra, 12, 12, 0, 0);
+        // 框外像素应被压暗
+        let out_i = ((0 * 12 + 0) * 4) as usize;
+        assert!(bgra[out_i] < 120);
+        // 两个聚光灯内部像素应保持 200 原始值未变暗
+        let in1 = ((3 * 12 + 3) * 4) as usize;
+        let in2 = ((8 * 12 + 8) * 4) as usize;
+        assert_eq!(bgra[in1], 200);
+        assert_eq!(bgra[in2], 200);
     }
 }

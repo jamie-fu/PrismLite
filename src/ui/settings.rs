@@ -1,9 +1,9 @@
-//! 按需创建的「雪棱轻玻 (Frosted Prism)」两组七项控制面板（纯 Win32 + Software Direct2D）
+//! 按需创建的「雪棱轻玻 (Frosted Prism)」两组六项控制面板（纯 Win32 + Software Direct2D）
 //! - 100% 还原 SnowAirLite v4 设计蓝图与交互原型：
 //!   * 顶部动态棱镜氛围光晕（冰川钴蓝 #1D6FF2 ↔ 防蓝光/日落护眼暖琥珀 #F59E0B）
-//!   * 左侧 220 DIP 轻磨砂导航轨：原创折纸棱镜 Logo + 实用「截图/录屏/秒搜」一键三联 + 两组七项导航
-//!   * 右侧轻磨砂画布 + 分组纯白/深墨轻卡 + 7 大真实可用功能面板：
-//!     常用工具：快捷翻译（真实气泡对话+WinHTTP异步译）、快捷搜索（真实MmapIndex检索）、历史记录（真实剪切板管理）、屏幕护眼（防蓝光滑块+日落式无打扰护眼）
+//!   * 左侧 220 DIP 轻磨砂导航轨：原创折纸棱镜 Logo + 实用「截图/录屏」一键双栏 + 两组六项导航
+//!   * 右侧轻磨砂画布 + 分组纯白/深墨轻卡 + 6 大真实可用功能面板：
+//!     常用工具：快捷翻译（真实气泡对话+WinHTTP异步译）、历史记录（真实剪切板管理）、屏幕护眼（防蓝光滑块+日落式无打扰护眼）
 //!     偏好设置：功能设置（大白话日常开关）、快捷键（点击按键框直接录制+冲突检测）、外观主题（4套双栏预览卡+截图工具栏显隐/尺寸/对齐自定义）
 //! - 严格遵循「按需创建、关闭即销毁」：关闭即 DestroyWindow + Drop(D2dCanvas + GDI Brush) 并通知主窗延迟回收工作集
 
@@ -24,12 +24,10 @@ use crate::modules::capture::pin;
 use crate::modules::clipboard::listener::{write_entry_to_clipboard, write_unicode_text};
 use crate::modules::clipboard::ring5::{ClipPayload, ClipboardRing5};
 use crate::modules::ocr_translate::{overlay, translator};
-use crate::modules::search::mmap_index::{FileCategory, MmapIndex, SearchHit};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
 use std::thread;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -71,20 +69,16 @@ const DEFAULT_W_DIP: f32 = 920.0;
 const DEFAULT_H_DIP: f32 = 648.0;
 
 const EDIT_ID_TRANSLATE: usize = 301;
-const EDIT_ID_SEARCH: usize = 302;
 const EN_CHANGE: u16 = 0x0300;
-const EM_SETCUEBANNER: u32 = 0x1501;
-const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_MULTILINE: u32 = 0x0004;
 const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_WANTRETURN: u32 = 0x1000;
 
-/// 控制面板与主消息循环共享的轻量运行态句柄（均在单线程或只读 RwLock 下安全访问）
+/// 控制面板与主消息循环共享的轻量运行态句柄（单线程安全访问）
 #[derive(Clone)]
 pub struct SettingsShared {
     pub config: Rc<RefCell<AppConfig>>,
     pub clip_ring: Rc<RefCell<ClipboardRing5>>,
-    pub search_index: Arc<RwLock<Option<MmapIndex>>>,
     pub eye_remaining_sec: Rc<Cell<u32>>,
     pub eye_paused: Rc<Cell<bool>>,
     pub sunset_offset_k: Rc<Cell<u32>>,
@@ -96,7 +90,6 @@ pub struct SettingsShared {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Translate,
-    Search,
     History,
     EyeCare,
     Features,
@@ -105,18 +98,12 @@ pub enum NavTab {
 }
 
 impl NavTab {
-    const TOOLS_GROUP: [Self; 4] = [
-        Self::Translate,
-        Self::Search,
-        Self::History,
-        Self::EyeCare,
-    ];
+    const TOOLS_GROUP: [Self; 3] = [Self::Translate, Self::History, Self::EyeCare];
     const PREFS_GROUP: [Self; 3] = [Self::Features, Self::Hotkeys, Self::Appearance];
 
     fn label(self) -> &'static str {
         match self {
             Self::Translate => "快捷翻译",
-            Self::Search => "快捷搜索",
             Self::History => "历史记录",
             Self::EyeCare => "屏幕护眼",
             Self::Features => "功能设置",
@@ -138,7 +125,6 @@ enum HistoryFilter {
 enum HotkeySlot {
     Screenshot,
     Record,
-    Search,
     Translate,
     InputTranslate,
     Clipboard,
@@ -156,14 +142,6 @@ enum HitAction {
     CycleTranslateEngine,
     SendTranslate,
     CopyTranslateTurn(usize),
-    // 快捷搜索页
-    SetSearchCategory(FileCategory),
-    CycleSearchIndexMode,
-    ClearSearchQuery,
-    FillSearchHint(u8),
-    OpenSearchHit(usize),
-    CopySearchHitPath(usize),
-    OpenSearchHitFolder(usize),
     // 历史记录页
     SetHistoryFilter(HistoryFilter),
     CycleClipboardCapacity,
@@ -236,11 +214,12 @@ struct PanelTranslateResult {
     translated: String,
 }
 
-const TOOLBAR_CUSTOM_ITEMS: [(&str, &str); 13] = [
+const TOOLBAR_CUSTOM_ITEMS: [(&str, &str); 14] = [
     ("rect", "矩形框"),
     ("ellipse", "椭圆"),
     ("arrow", "箭头"),
     ("pen", "画笔"),
+    ("spotlight", "聚光灯"),
     ("mosaic", "马赛克"),
     ("text", "文字"),
     ("number", "序号"),
@@ -275,12 +254,6 @@ struct SettingsState {
     translate_edit: HWND,
     translate_orig_proc: WNDPROC,
     translate_draft_len: usize,
-    // 快捷搜索页状态
-    search_edit: HWND,
-    search_orig_proc: WNDPROC,
-    search_category: FileCategory,
-    search_query: String,
-    search_hits: Vec<SearchHit>,
     // 历史记录页状态
     history_filter: HistoryFilter,
     thumb_cache: HashMap<String, Option<ID2D1Bitmap>>,
@@ -409,19 +382,16 @@ impl SettingsState {
         let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
         let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
 
-        // 输入框内仅响应 Tab / Ctrl+←→ /（搜索框为空时的 ←→）
+        // 输入框内仅响应 Ctrl+←→ / 特定情况下的 ↑↓
         let is_lr = vk == VK_LEFT.0 || vk == VK_RIGHT.0;
         let is_tab = vk == VK_TAB.0;
         let is_ud = vk == VK_UP.0 || vk == VK_DOWN.0;
 
         if from_edit {
-            let allow_lr = (self.active_tab == NavTab::Search
-                && (is_tab || (is_lr && (ctrl || self.search_query.is_empty()))))
-                || (self.active_tab == NavTab::Translate && is_lr && ctrl);
+            let allow_lr = self.active_tab == NavTab::Translate && is_lr && ctrl;
             let allow_ud = is_ud
-                && (self.active_tab == NavTab::Search
-                    || (self.active_tab == NavTab::Translate
-                        && (ctrl || self.translate_draft_len == 0)));
+                && self.active_tab == NavTab::Translate
+                && (ctrl || self.translate_draft_len == 0);
             if !allow_lr && !allow_ud {
                 return false;
             }
@@ -441,23 +411,6 @@ impl SettingsState {
                         ],
                         dir,
                     );
-                    self.invalidate();
-                    return true;
-                }
-                NavTab::Search => {
-                    self.search_category = cycle_slice(
-                        self.search_category,
-                        &[
-                            FileCategory::All,
-                            FileCategory::Doc,
-                            FileCategory::Image,
-                            FileCategory::Code,
-                            FileCategory::Video,
-                            FileCategory::Folder,
-                        ],
-                        dir,
-                    );
-                    self.run_live_search();
                     self.invalidate();
                     return true;
                 }
@@ -516,7 +469,6 @@ impl SettingsState {
                 self.active_tab,
                 &[
                     NavTab::Translate,
-                    NavTab::Search,
                     NavTab::History,
                     NavTab::EyeCare,
                     NavTab::Features,
@@ -548,31 +500,7 @@ impl SettingsState {
             } else {
                 let _ = ShowWindow(self.translate_edit, SW_HIDE);
             }
-
-            if self.active_tab == NavTab::Search {
-                let sy = HEADER_H + 62.0;
-                let ex = self.dip_to_px(cx + 36.0);
-                let ey = self.dip_to_px(sy + 9.0);
-                let ew = self.dip_to_px((cw - 160.0).max(100.0));
-                let eh = self.dip_to_px(22.0);
-                let _ = MoveWindow(self.search_edit, ex, ey, ew, eh, true);
-                let _ = ShowWindow(self.search_edit, SW_SHOW);
-            } else {
-                let _ = ShowWindow(self.search_edit, SW_HIDE);
-            }
         }
-    }
-
-    fn run_live_search(&mut self) {
-        let q = read_edit_text(self.search_edit);
-        self.search_query = q.clone();
-        if let Ok(guard) = self.shared.search_index.read() {
-            if let Some(idx) = guard.as_ref() {
-                self.search_hits = idx.query(&q, self.search_category, 9);
-                return;
-            }
-        }
-        self.search_hits.clear();
     }
 
     fn trigger_panel_translate(&mut self) {
@@ -719,7 +647,6 @@ impl SettingsState {
             let pairs = [
                 (HotkeySlot::Screenshot, hk.screenshot.as_str()),
                 (HotkeySlot::Record, hk.record.as_str()),
-                (HotkeySlot::Search, hk.search.as_str()),
                 (HotkeySlot::Translate, hk.translate.as_str()),
                 (HotkeySlot::InputTranslate, hk.input_translate.as_str()),
                 (HotkeySlot::Clipboard, hk.clipboard.as_str()),
@@ -739,7 +666,6 @@ impl SettingsState {
             match slot {
                 HotkeySlot::Screenshot => cfg.hotkeys.screenshot = formatted.clone(),
                 HotkeySlot::Record => cfg.hotkeys.record = formatted.clone(),
-                HotkeySlot::Search => cfg.hotkeys.search = formatted.clone(),
                 HotkeySlot::Translate => cfg.hotkeys.translate = formatted.clone(),
                 HotkeySlot::InputTranslate => cfg.hotkeys.input_translate = formatted.clone(),
                 HotkeySlot::Clipboard => cfg.hotkeys.clipboard = formatted.clone(),
@@ -760,12 +686,7 @@ impl SettingsState {
                 self.active_tab = tab;
                 self.mem_mb = current_working_set_mb();
                 self.layout_child_edits();
-                if tab == NavTab::Search {
-                    self.run_live_search();
-                    unsafe {
-                        let _ = SetFocus(Some(self.search_edit));
-                    }
-                } else if tab == NavTab::Translate {
+                if tab == NavTab::Translate {
                     unsafe {
                         let _ = SetFocus(Some(self.translate_edit));
                     }
@@ -782,7 +703,6 @@ impl SettingsState {
                     HotkeyAction::Record => 2,
                     HotkeyAction::Clipboard => 3,
                     HotkeyAction::Translate => 4,
-                    HotkeyAction::Search => 5,
                     HotkeyAction::InputTranslate => 6,
                 };
                 unsafe {
@@ -840,62 +760,6 @@ impl SettingsState {
                     let _ = write_unicode_text(&txt);
                     self.shared.clip_ring.borrow_mut().push_text(&txt);
                     self.status_hint = Some("译文已复制并存入第 1 条剪切板".to_string());
-                    self.invalidate();
-                }
-            }
-            // === 快捷搜索页 ===
-            HitAction::SetSearchCategory(cat) => {
-                self.search_category = cat;
-                self.run_live_search();
-                self.invalidate();
-            }
-            HitAction::CycleSearchIndexMode => {
-                let next_hint = {
-                    let mut cfg = self.shared.config.borrow_mut();
-                    cycle_str(
-                        &mut cfg.quick_search.index_mode,
-                        &["full_ntfs_mft", "smart_folders"],
-                    );
-                    if cfg.quick_search.index_mode == "full_ntfs_mft" {
-                        "已切换为全盘极速搜索（后台构建索引中）"
-                    } else {
-                        "已切换为仅搜索常用目录"
-                    }
-                };
-                self.save_and_notify(next_hint);
-            }
-            HitAction::ClearSearchQuery => {
-                set_edit_text(self.search_edit, "");
-                self.run_live_search();
-                self.invalidate();
-            }
-            HitAction::FillSearchHint(idx) => {
-                let kw = if idx == 0 { "ext:pdf" } else { "ext:png" };
-                set_edit_text(self.search_edit, kw);
-                self.run_live_search();
-                self.invalidate();
-            }
-            HitAction::OpenSearchHit(idx) => {
-                if let Some(hit) = self.search_hits.get(idx) {
-                    open_path_shell(&hit.path, false);
-                    self.status_hint = Some(format!("已打开：{}", hit.name));
-                    self.invalidate();
-                }
-            }
-            HitAction::CopySearchHitPath(idx) => {
-                if let Some(hit) = self.search_hits.get(idx) {
-                    let p = hit.path.clone();
-                    let name = hit.name.clone();
-                    let _ = write_unicode_text(&p);
-                    self.shared.clip_ring.borrow_mut().push_text(&p);
-                    self.status_hint = Some(format!("已复制路径并写入剪切板：{name}"));
-                    self.invalidate();
-                }
-            }
-            HitAction::OpenSearchHitFolder(idx) => {
-                if let Some(hit) = self.search_hits.get(idx) {
-                    open_path_shell(&hit.path, true);
-                    self.status_hint = Some(format!("已定位所在目录：{}", hit.name));
                     self.invalidate();
                 }
             }
@@ -1255,10 +1119,6 @@ impl SettingsState {
                             cfg.hotkeys.record = def.record.clone();
                             def.record
                         }
-                        HotkeySlot::Search => {
-                            cfg.hotkeys.search = def.search.clone();
-                            def.search
-                        }
                         HotkeySlot::Translate => {
                             cfg.hotkeys.translate = def.translate.clone();
                             def.translate
@@ -1385,9 +1245,6 @@ impl SettingsState {
         // 拷贝需要渲染的快照，避免在持有 canvas 借用期间产生借用冲突
         let clip_entries = self.shared.clip_ring.borrow().entries().to_vec();
         let recordings = self.shared.recent_recordings.borrow().clone();
-        let search_hits = self.search_hits.clone();
-        let search_query = self.search_query.clone();
-        let search_cat = self.search_category;
         let hist_filter = self.history_filter;
         let rec_hk = self.recording_hotkey;
         let update_checking = self.update_checking;
@@ -1434,7 +1291,7 @@ impl SettingsState {
         c.draw_line(NAV_WIDTH, 0.0, NAV_WIDTH, h, 1.0, pal.rail_border);
 
         // ============================================================
-        // 1. 左侧导航轨：品牌卡 + 快捷三联 + 两组七项 + 底部状态
+        // 1. 左侧导航轨：品牌卡 + 快捷双栏 + 两组六项 + 底部状态
         // ============================================================
         let logo_box = rect(16.0, 16.0, 48.0, 48.0);
         c.fill_rounded_rect(logo_box, 10.0, pal.rail_item_active_bg);
@@ -1458,25 +1315,24 @@ impl SettingsState {
             VALIGN_CENTER,
         );
 
-        // 一键快捷三联胶囊（截图 / 录屏 / 秒搜）
-        let trio_bg = rect(16.0, 62.0, NAV_WIDTH - 16.0, 106.0);
-        c.fill_rounded_rect(trio_bg, 12.0, pal.segment_track);
-        let trio_w = (trio_bg.right - trio_bg.left - 12.0) / 3.0;
-        let trios = [
+        // 一键快捷双栏胶囊（截图 / 录屏）
+        let duo_bg = rect(16.0, 62.0, NAV_WIDTH - 16.0, 106.0);
+        c.fill_rounded_rect(duo_bg, 12.0, pal.segment_track);
+        let duo_w = (duo_bg.right - duo_bg.left - 10.0) / 2.0;
+        let duos = [
             ("截图", HotkeyAction::Screenshot),
             ("录屏", HotkeyAction::Record),
-            ("秒搜", HotkeyAction::Search),
         ];
-        for (i, (lbl, act)) in trios.iter().enumerate() {
-            let bx = trio_bg.left + 4.0 + i as f32 * (trio_w + 2.0);
-            let br = rect(bx, trio_bg.top + 4.0, bx + trio_w, trio_bg.bottom - 4.0);
+        for (i, (lbl, act)) in duos.iter().enumerate() {
+            let bx = duo_bg.left + 4.0 + i as f32 * (duo_w + 2.0);
+            let br = rect(bx, duo_bg.top + 4.0, bx + duo_w, duo_bg.bottom - 4.0);
             let is_h = hover == Some(HitAction::TriggerAction(*act));
             if is_h {
                 c.fill_rounded_rect(br, 9.0, pal.rail_item_active_bg);
                 c.stroke_rounded_rect(br, 9.0, 1.0, pal.card_border);
             }
             let col = if is_h { pal.accent } else { pal.text_body };
-            draw_trio_glyph(c, i, (br.left + br.right) * 0.5, br.top + 12.0, col);
+            draw_duo_glyph(c, i, (br.left + br.right) * 0.5, br.top + 12.0, col);
             c.draw_text(
                 lbl,
                 &c.font_small,
@@ -1491,7 +1347,7 @@ impl SettingsState {
             });
         }
 
-        // 两组七项导航
+        // 两组六项导航
         let mut ny = 122.0;
         let groups: [(&str, &[NavTab]); 2] = [
             ("常用工具", &NavTab::TOOLS_GROUP),
@@ -1750,22 +1606,6 @@ impl SettingsState {
                     &mut zones,
                 );
             }
-            NavTab::Search => {
-                draw_tab_search(
-                    c,
-                    &pal,
-                    &cfg,
-                    cx,
-                    cy,
-                    cw,
-                    ch,
-                    search_cat,
-                    &search_query,
-                    &search_hits,
-                    hover,
-                    &mut zones,
-                );
-            }
             NavTab::History => {
                 draw_tab_history(
                     c,
@@ -1879,9 +1719,6 @@ pub fn open_or_focus(
                 if !ptr.is_null() {
                     (*ptr).active_tab = tab;
                     (*ptr).layout_child_edits();
-                    if tab == NavTab::Search {
-                        (*ptr).run_live_search();
-                    }
                     (*ptr).invalidate();
                 }
             }
@@ -1942,11 +1779,6 @@ pub fn open_or_focus(
             translate_edit: HWND::default(),
             translate_orig_proc: None,
             translate_draft_len: 0,
-            search_edit: HWND::default(),
-            search_orig_proc: None,
-            search_category: FileCategory::All,
-            search_query: String::new(),
-            search_hits: Vec::new(),
             history_filter: HistoryFilter::All,
             thumb_cache: HashMap::new(),
             recording_hotkey: None,
@@ -2031,38 +1863,6 @@ pub fn open_or_focus(
         }
 
         // 创建「快捷搜索」原生单行输入框 + 原生 Cue Banner 占位提示
-        if let Ok(se) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            PCWSTR::null(),
-            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL),
-            0,
-            0,
-            100,
-            24,
-            Some(hwnd),
-            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                EDIT_ID_SEARCH as *mut std::ffi::c_void,
-            )),
-            Some(hinst.into()),
-            None,
-        ) {
-            (*state_ptr).search_edit = se;
-            let _ = SendMessageW(se, WM_SETFONT, Some(WPARAM(hfont.0 as usize)), Some(LPARAM(1)));
-            let cue: Vec<u16> = "搜索文件名或后缀（如：简历、Capture、ext:pdf）..."
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let _ = SendMessageW(
-                se,
-                EM_SETCUEBANNER,
-                Some(WPARAM(1)),
-                Some(LPARAM(cue.as_ptr() as isize)),
-            );
-            let prev = SetWindowLongPtrW(se, GWLP_WNDPROC, search_edit_proc as *const () as isize);
-            (*state_ptr).search_orig_proc = std::mem::transmute(prev);
-        }
-
         // 按真实 DPI 居中
         let scaled_w = (DEFAULT_W_DIP * dpi / 96.0).round() as i32;
         let scaled_h = (DEFAULT_H_DIP * dpi / 96.0).round() as i32;
@@ -2074,9 +1874,6 @@ pub fn open_or_focus(
         apply_window_chrome(hwnd, dark);
 
         (*state_ptr).layout_child_edits();
-        if start_tab == NavTab::Search {
-            (*state_ptr).run_live_search();
-        }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -2132,39 +1929,6 @@ unsafe extern "system" fn translate_edit_proc(
     }
 }
 
-unsafe extern "system" fn search_edit_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd).unwrap_or_default();
-        let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut SettingsState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let state = &mut *ptr;
-        if msg == WM_KEYDOWN {
-            let vk = wparam.0 as u16;
-            if vk == VK_RETURN.0 {
-                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                if !state.search_hits.is_empty() {
-                    if ctrl {
-                        state.handle_click(HitAction::OpenSearchHitFolder(0));
-                    } else {
-                        state.handle_click(HitAction::OpenSearchHit(0));
-                    }
-                }
-                return LRESULT(0);
-            } else if state.handle_nav_keys(vk, true) {
-                return LRESULT(0);
-            }
-        }
-        CallWindowProcW(state.search_orig_proc, hwnd, msg, wparam, lparam)
-    }
-}
-
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2199,15 +1963,10 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as usize;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                if code == EN_CHANGE {
-                    if id == EDIT_ID_SEARCH {
-                        state.run_live_search();
-                        state.invalidate();
-                    } else if id == EDIT_ID_TRANSLATE {
-                        state.translate_draft_len =
-                            read_edit_text(state.translate_edit).chars().count();
-                        state.invalidate();
-                    }
+                if code == EN_CHANGE && id == EDIT_ID_TRANSLATE {
+                    state.translate_draft_len =
+                        read_edit_text(state.translate_edit).chars().count();
+                    state.invalidate();
                 }
                 LRESULT(0)
             }
@@ -2261,8 +2020,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 let vk = wparam.0 as u16;
                 let focus = GetFocus();
-                let in_edit = (!state.translate_edit.is_invalid() && focus == state.translate_edit)
-                    || (!state.search_edit.is_invalid() && focus == state.search_edit);
+                let in_edit = !state.translate_edit.is_invalid() && focus == state.translate_edit;
                 if state.handle_nav_keys(vk, in_edit) {
                     return LRESULT(0);
                 }
@@ -2583,222 +2341,6 @@ fn draw_tab_translate(
         rect(x + w - 140.0, composer_top + 79.0, send_r.left - 12.0, composer_top + 107.0),
         pal.text_muted,
         ALIGN_RIGHT,
-        VALIGN_CENTER,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_tab_search(
-    c: &D2dCanvas,
-    pal: &Palette,
-    cfg: &AppConfig,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    cat: FileCategory,
-    query: &str,
-    hits: &[SearchHit],
-    hover: Option<HitAction>,
-    zones: &mut Vec<HitZone>,
-) {
-    // 1. 分类分段控制器 + 范围切换 + 聚焦浮窗按钮
-    let cats = [
-        (FileCategory::All, "全部"),
-        (FileCategory::Doc, "文档"),
-        (FileCategory::Image, "图片"),
-        (FileCategory::Code, "代码"),
-        (FileCategory::Video, "视频"),
-        (FileCategory::Folder, "文件夹"),
-    ];
-    let seg_r = rect(x, y, x + 312.0, y + 32.0);
-    c.fill_rounded_rect(seg_r, 9.0, pal.segment_track);
-    let item_w = (seg_r.right - seg_r.left - 6.0) / cats.len() as f32;
-    for (i, (fc, lbl)) in cats.iter().enumerate() {
-        let r = rect(
-            seg_r.left + 3.0 + i as f32 * item_w,
-            seg_r.top + 3.0,
-            seg_r.left + 3.0 + (i + 1) as f32 * item_w,
-            seg_r.bottom - 3.0,
-        );
-        let active = cat == *fc;
-        if active {
-            c.fill_rounded_rect(r, 7.0, pal.segment_active);
-        }
-        c.draw_text(
-            lbl,
-            &c.font_small,
-            r,
-            if active { pal.text_primary } else { pal.text_secondary },
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
-        zones.push(HitZone {
-            rect: r,
-            action: HitAction::SetSearchCategory(*fc),
-        });
-    }
-
-    let spot_r = rect(x + w - 134.0, y, x + w, y + 32.0);
-    let spot_lbl = format!("聚焦浮窗 ({})", cfg.hotkeys.search);
-    draw_outline_btn(
-        c,
-        pal,
-        spot_r,
-        &spot_lbl,
-        hover == Some(HitAction::TriggerAction(HotkeyAction::Search)),
-        false,
-    );
-    zones.push(HitZone {
-        rect: spot_r,
-        action: HitAction::TriggerAction(HotkeyAction::Search),
-    });
-
-    let mode_r = rect(spot_r.left - 118.0, y, spot_r.left - 8.0, y + 32.0);
-    let mode_lbl = if cfg.quick_search.index_mode == "full_ntfs_mft" {
-        "全盘极速搜索 ▾"
-    } else {
-        "仅常用目录 ▾"
-    };
-    draw_outline_btn(
-        c,
-        pal,
-        mode_r,
-        mode_lbl,
-        hover == Some(HitAction::CycleSearchIndexMode),
-        false,
-    );
-    zones.push(HitZone {
-        rect: mode_r,
-        action: HitAction::CycleSearchIndexMode,
-    });
-
-    // 2. 搜索输入框白卡（内置原生单行 EDIT 控件）
-    let box_y = y + 44.0;
-    let search_r = rect(x, box_y, x + w, box_y + 40.0);
-    draw_card(c, pal, search_r, 10.0);
-    draw_search_magnifier(c, x + 13.0, box_y + 13.0, pal.text_muted);
-
-    if query.is_empty() {
-        let h1 = rect(x + w - 114.0, box_y + 8.0, x + w - 62.0, box_y + 32.0);
-        c.draw_text(
-            "ext:pdf",
-            &c.font_mono,
-            h1,
-            if hover == Some(HitAction::FillSearchHint(0)) {
-                pal.accent
-            } else {
-                pal.text_muted
-            },
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
-        zones.push(HitZone { rect: h1, action: HitAction::FillSearchHint(0) });
-
-        let h2 = rect(x + w - 58.0, box_y + 8.0, x + w - 10.0, box_y + 32.0);
-        c.draw_text(
-            "ext:png",
-            &c.font_mono,
-            h2,
-            if hover == Some(HitAction::FillSearchHint(1)) {
-                pal.accent
-            } else {
-                pal.text_muted
-            },
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
-        zones.push(HitZone { rect: h2, action: HitAction::FillSearchHint(1) });
-    } else {
-        let clr_r = rect(x + w - 34.0, box_y + 8.0, x + w - 10.0, box_y + 32.0);
-        c.fill_rounded_rect(clr_r, 12.0, pal.segment_track);
-        c.draw_text("×", &c.font_body, clr_r, pal.text_secondary, ALIGN_CENTER, VALIGN_CENTER);
-        zones.push(HitZone { rect: clr_r, action: HitAction::ClearSearchQuery });
-    }
-
-    // 3. 分组白卡搜索结果列表
-    let list_top = box_y + 52.0;
-    let list_bottom = (y + h - 26.0).max(list_top + 120.0);
-    let list_r = rect(x, list_top, x + w, list_bottom);
-    draw_card(c, pal, list_r, 12.0);
-
-    if hits.is_empty() {
-        c.draw_text(
-            "输入关键词或后缀（如 ext:pdf / ext:rs / folder:）实时检索本地文件索引",
-            &c.font_small,
-            list_r,
-            pal.text_muted,
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
-    } else {
-        let row_h = 44.0;
-        let max_rows = ((list_bottom - list_top - 8.0) / row_h).floor() as usize;
-        for (i, hit) in hits.iter().take(max_rows.max(1)).enumerate() {
-            let ry = list_top + 4.0 + i as f32 * row_h;
-            let rr = rect(x + 4.0, ry, x + w - 4.0, ry + row_h - 2.0);
-            if i > 0 {
-                c.draw_line(x + 14.0, ry, x + w - 14.0, ry, 1.0, pal.divider);
-            }
-            if hover == Some(HitAction::OpenSearchHit(i)) {
-                c.fill_rounded_rect(rr, 8.0, pal.accent_soft_bg);
-            }
-
-            let tag_col = match hit.category {
-                FileCategory::Code => pal.accent,
-                FileCategory::Doc => pal.amber,
-                FileCategory::Image => pal.sage,
-                FileCategory::Video => pal.danger,
-                FileCategory::Folder => rgb(0x32ADE6),
-                _ => pal.text_muted,
-            };
-            let dot = rect(x + 16.0, ry + 16.0, x + 26.0, ry + 26.0);
-            c.fill_rounded_rect(dot, 3.0, tag_col);
-
-            c.draw_text(
-                &hit.name,
-                &c.font_body_medium,
-                rect(x + 36.0, ry + 3.0, x + w - 128.0, ry + 22.0),
-                pal.text_primary,
-                ALIGN_LEFT,
-                VALIGN_CENTER,
-            );
-            c.draw_text(
-                &hit.path,
-                &c.font_mono,
-                rect(x + 36.0, ry + 22.0, x + w - 128.0, ry + 39.0),
-                pal.text_muted,
-                ALIGN_LEFT,
-                VALIGN_CENTER,
-            );
-
-            // 点击行打开文件
-            zones.push(HitZone {
-                rect: rect(rr.left, rr.top, x + w - 122.0, rr.bottom),
-                action: HitAction::OpenSearchHit(i),
-            });
-
-            // 右侧复制路径 & 打开目录
-            let cp_r = rect(x + w - 114.0, ry + 8.0, x + w - 62.0, ry + 34.0);
-            draw_outline_btn(c, pal, cp_r, "复制", hover == Some(HitAction::CopySearchHitPath(i)), false);
-            zones.push(HitZone { rect: cp_r, action: HitAction::CopySearchHitPath(i) });
-
-            let dir_r = rect(x + w - 56.0, ry + 8.0, x + w - 10.0, ry + 34.0);
-            draw_outline_btn(c, pal, dir_r, "目录", hover == Some(HitAction::OpenSearchHitFolder(i)), false);
-            zones.push(HitZone { rect: dir_r, action: HitAction::OpenSearchHitFolder(i) });
-        }
-    }
-
-    c.draw_text(
-        &format!(
-            "点击直接打开 · 按 {} 随时在桌面呼出聚焦浮窗 · 共 {} 项",
-            cfg.hotkeys.search,
-            hits.len()
-        ),
-        &c.font_small,
-        rect(x + 2.0, list_bottom + 6.0, x + w, list_bottom + 24.0),
-        pal.text_muted,
-        ALIGN_LEFT,
         VALIGN_CENTER,
     );
 }
@@ -3465,7 +3007,6 @@ fn draw_tab_hotkeys(
     let rows = [
         (HotkeySlot::Screenshot, "区域截图 / 贴图", "支持 F1–F12 或任意组合键", cfg.hotkeys.screenshot.as_str()),
         (HotkeySlot::Record, "屏幕录制 (MP4 / GIF)", "启动录屏胶囊与点击波纹特效", cfg.hotkeys.record.as_str()),
-        (HotkeySlot::Search, "快速找文件", "呼出桌面居中搜索浮窗", cfg.hotkeys.search.as_str()),
         (HotkeySlot::Translate, "快捷翻译 / OCR", "呼出翻译或划屏离线 OCR 识别", cfg.hotkeys.translate.as_str()),
         (HotkeySlot::InputTranslate, "输入框打中文直接译", "微信/浏览器打完中文按热键原地变外语", cfg.hotkeys.input_translate.as_str()),
         (HotkeySlot::Clipboard, "剪切板队列", "默认保留 Ctrl+V 习惯连按原地换条", cfg.hotkeys.clipboard.as_str()),
@@ -3618,7 +3159,7 @@ fn draw_tab_appearance(
         if cfg.toolbar.hidden_ids.iter().any(|h| h == id) {
             continue;
         }
-        let grp = if idx <= 6 { 0 } else if idx == 7 { 1 } else { 2 };
+        let grp = if idx <= 8 { 0 } else if idx == 9 { 1 } else { 2 };
         if any_drawn && grp != last_group {
             c.draw_line(tx + 2.0, ty + 6.0, tx + 2.0, ty + btn_sz - 6.0, 1.0, pal.divider);
             tx += 9.0;
@@ -3815,30 +3356,21 @@ fn draw_subtle_pill(
     c.draw_text(label, &c.font_body_medium, r, color, ALIGN_CENTER, VALIGN_CENTER);
 }
 
-fn draw_trio_glyph(c: &D2dCanvas, idx: usize, cx: f32, cy: f32, col: D2D1_COLOR_F) {
+fn draw_duo_glyph(c: &D2dCanvas, idx: usize, cx: f32, cy: f32, col: D2D1_COLOR_F) {
     match idx {
         0 => {
             // 相机/截图
             c.stroke_rounded_rect(rect(cx - 6.0, cy - 4.0, cx + 6.0, cy + 4.5), 2.0, 1.4, col);
             c.stroke_rounded_rect(rect(cx - 2.2, cy - 1.8, cx + 2.2, cy + 2.6), 2.2, 1.3, col);
         }
-        1 => {
+        _ => {
             // 录屏摄像机
             c.stroke_rounded_rect(rect(cx - 6.5, cy - 4.0, cx + 2.5, cy + 4.0), 1.8, 1.4, col);
             c.draw_line(cx + 2.5, cy - 1.5, cx + 6.5, cy - 3.5, 1.4, col);
             c.draw_line(cx + 6.5, cy - 3.5, cx + 6.5, cy + 3.5, 1.4, col);
             c.draw_line(cx + 6.5, cy + 3.5, cx + 2.5, cy + 1.5, 1.4, col);
         }
-        _ => {
-            // 秒搜放大镜
-            draw_search_magnifier(c, cx - 5.5, cy - 5.5, col);
-        }
     }
-}
-
-fn draw_search_magnifier(c: &D2dCanvas, x: f32, y: f32, col: D2D1_COLOR_F) {
-    c.stroke_rounded_rect(rect(x, y, x + 9.0, y + 9.0), 4.5, 1.5, col);
-    c.draw_line(x + 7.8, y + 7.8, x + 12.0, y + 12.0, 1.6, col);
 }
 
 fn draw_nav_glyph(c: &D2dCanvas, tab: NavTab, x: f32, y: f32, col: D2D1_COLOR_F) {
@@ -3849,7 +3381,6 @@ fn draw_nav_glyph(c: &D2dCanvas, tab: NavTab, x: f32, y: f32, col: D2D1_COLOR_F)
             c.draw_line(x + 1.5, y + 8.0, x + 14.5, y + 8.0, 1.5, col);
             c.stroke_rounded_rect(rect(x + 5.0, y + 5.0, x + 11.0, y + 11.0), 3.0, 1.3, col);
         }
-        NavTab::Search => draw_search_magnifier(c, x + 1.5, y + 1.5, col),
         NavTab::History => {
             c.stroke_rounded_rect(rect(x + 1.5, y + 3.5, x + 14.5, y + 13.5), 2.5, 1.5, col);
             c.draw_line(x + 1.5, y + 6.5, x + 7.5, y + 6.5, 1.4, col);

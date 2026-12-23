@@ -25,7 +25,6 @@ const TRAY_ICON_ID: u32 = 1;
 pub const CMD_OPEN_SETTINGS: u32 = 1001;
 pub const CMD_SCREENSHOT: u32 = 1002;
 pub const CMD_RECORD: u32 = 1003;
-pub const CMD_SEARCH: u32 = 1004;
 pub const CMD_CLIPBOARD: u32 = 1005;
 pub const CMD_TRANSLATE: u32 = 1006;
 pub const CMD_TOGGLE_BLUELIGHT: u32 = 1007;
@@ -126,12 +125,6 @@ impl TrayIcon {
                 MF_STRING,
                 CMD_RECORD as usize,
                 &format!("屏幕录制\t{}", cfg.hotkeys.record),
-            );
-            append_item(
-                hmenu,
-                MF_STRING,
-                CMD_SEARCH as usize,
-                &format!("快捷搜索\t{}", cfg.hotkeys.search),
             );
             append_item(
                 hmenu,

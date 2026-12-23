@@ -133,9 +133,14 @@ impl ClipboardRing5 {
                 let single: String = preview
                     .chars()
                     .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
-                    .take(64)
+                    .take(128)
                     .collect();
-                single.trim().to_string()
+                let trimmed = single.trim();
+                if is_path_or_url(trimmed) {
+                    middle_ellipsis(trimmed, 18, 20)
+                } else {
+                    trimmed.chars().take(64).collect()
+                }
             }
             ClipPayload::Color { raw, argb } => {
                 let r = (argb >> 16) & 0xFF;
@@ -154,11 +159,8 @@ impl ClipboardRing5 {
             }
             ClipPayload::Files(paths) => {
                 if paths.len() == 1 {
-                    let name = Path::new(&paths[0])
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| paths[0].clone());
-                    format!("文件：{name}")
+                    let full = paths[0].trim();
+                    format!("文件：{}", middle_ellipsis(full, 15, 19))
                 } else {
                     format!("{} 个文件", paths.len())
                 }
@@ -490,11 +492,76 @@ pub fn parse_color_literal(s: &str) -> Option<u32> {
     None
 }
 
+/// 判断单行文本是否像本地路径或 HTTP/HTTPS 网址（适合做「中间省略」保留头尾）
+fn is_path_or_url(s: &str) -> bool {
+    if s.contains(' ') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_win_drive || s.starts_with(r"\\") {
+        return s.matches(['\\', '/']).count() >= 2;
+    }
+    false
+}
+
+/// 按字符数执行中间省略，保留头尾关键信息（如 `C:\Users\…\report.pdf`）
+fn middle_ellipsis(s: &str, head_chars: usize, tail_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= head_chars + tail_chars + 1 {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(head_chars + tail_chars + 4);
+    for &ch in &chars[..head_chars] {
+        out.push(ch);
+    }
+    out.push('…');
+    for &ch in &chars[chars.len() - tail_chars..] {
+        out.push(ch);
+    }
+    out
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_middle_ellipsis_and_paths() {
+        assert_eq!(middle_ellipsis("short.txt", 15, 19), "short.txt");
+        let p = r"C:\Users\Administrator\Documents\Projects\SnowAirLite\dist\PrismLite-v0.2.3-win64.exe";
+        let out = middle_ellipsis(p, 15, 19);
+        assert!(out.starts_with(r"C:\Users\Admini"));
+        assert!(out.contains('…'));
+        assert!(out.ends_with("te-v0.2.3-win64.exe"));
+        assert!(is_path_or_url(p));
+        assert!(is_path_or_url("https://github.com/jamie-fu/PrismLite/releases/tag/v0.2.3"));
+        assert!(!is_path_or_url("这是一段普通的中文测试文本，不包含路径或网址"));
+        assert!(!is_path_or_url("hello world https://example.com"));
+    }
+
+    #[test]
+    fn test_parse_color_literal_safety() {
+        assert_eq!(parse_color_literal("#FFF"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_color_literal("#1D6FF2"), Some(0xFF1D_6FF2));
+        assert_eq!(parse_color_literal("rgb(7, 193, 96)"), Some(0xFF07_C160));
+        assert_eq!(parse_color_literal("#中文"), None);
+        assert_eq!(parse_color_literal("rgb(999,0,0)"), None);
+    }
 }
 
 fn get_str(obj: &Object, key: &str) -> Option<String> {

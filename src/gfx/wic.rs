@@ -41,7 +41,9 @@ pub fn save_bgra_to_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Re
 
         let mut frame = None;
         encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.expect("WIC CreateNewFrame returned None");
+        let frame = frame.ok_or_else(|| {
+            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+        })?;
         frame.Initialize(None)?;
         frame.SetSize(width, height)?;
 

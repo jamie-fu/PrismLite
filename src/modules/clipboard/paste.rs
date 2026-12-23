@@ -7,7 +7,6 @@
 
 use crate::core::lifecycle::{
     WM_APP_CLIP_CYCLE_COMMIT, WM_APP_CLIP_CYCLE_STEP, WM_APP_INPUT_TRANSLATE,
-    WM_APP_TRIGGER_ACTION,
 };
 use crate::modules::clipboard::listener::write_entry_to_clipboard;
 use crate::modules::clipboard::ring5::{ClipEntry, ClipboardRing5};
@@ -30,40 +29,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static HOOK_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRIPLE_SPACE_ENABLED: AtomicBool = AtomicBool::new(false);
-static DOUBLE_CTRL_SEARCH_ENABLED: AtomicBool = AtomicBool::new(false);
 static INJECTING_INPUT: AtomicBool = AtomicBool::new(false);
 static CYCLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CYCLE_PRESS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SPACE_T1: AtomicU64 = AtomicU64::new(0);
 static SPACE_T2: AtomicU64 = AtomicU64::new(0);
-static CTRL_CLEAN_DOWN: AtomicBool = AtomicBool::new(false);
-static CTRL_LAST_UP: AtomicU64 = AtomicU64::new(0);
 
 pub struct CtrlVCycleHook {
     hhook: Option<HHOOK>,
 }
 
 impl CtrlVCycleHook {
-    pub fn install(
-        host_hwnd: HWND,
-        enabled: bool,
-        triple_space: bool,
-        double_ctrl_search: bool,
-    ) -> Self {
+    pub fn install(host_hwnd: HWND, enabled: bool, triple_space: bool) -> Self {
         HOOK_HOST_HWND.store(host_hwnd.0 as isize, Ordering::SeqCst);
         HOOK_ENABLED.store(enabled, Ordering::SeqCst);
         TRIPLE_SPACE_ENABLED.store(triple_space, Ordering::SeqCst);
-        DOUBLE_CTRL_SEARCH_ENABLED.store(double_ctrl_search, Ordering::SeqCst);
         let hhook = unsafe {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok()
         };
         Self { hhook }
     }
 
-    pub fn set_enabled(&self, enabled: bool, triple_space: bool, double_ctrl_search: bool) {
+    pub fn set_enabled(&self, enabled: bool, triple_space: bool) {
         HOOK_ENABLED.store(enabled, Ordering::SeqCst);
         TRIPLE_SPACE_ENABLED.store(triple_space, Ordering::SeqCst);
-        DOUBLE_CTRL_SEARCH_ENABLED.store(double_ctrl_search, Ordering::SeqCst);
         if !enabled {
             CYCLE_ACTIVE.store(false, Ordering::SeqCst);
             CYCLE_PRESS_COUNT.store(0, Ordering::SeqCst);
@@ -71,10 +60,6 @@ impl CtrlVCycleHook {
         if !triple_space {
             SPACE_T1.store(0, Ordering::Relaxed);
             SPACE_T2.store(0, Ordering::Relaxed);
-        }
-        if !double_ctrl_search {
-            CTRL_CLEAN_DOWN.store(false, Ordering::Relaxed);
-            CTRL_LAST_UP.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -93,11 +78,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     unsafe {
         let cycle_on = HOOK_ENABLED.load(Ordering::Relaxed);
         let triple_on = TRIPLE_SPACE_ENABLED.load(Ordering::Relaxed);
-        let dbl_ctrl_on = DOUBLE_CTRL_SEARCH_ENABLED.load(Ordering::Relaxed);
-        if code < 0
-            || (!cycle_on && !triple_on && !dbl_ctrl_on)
-            || INJECTING_INPUT.load(Ordering::Relaxed)
-        {
+        if code < 0 || (!cycle_on && !triple_on) || INJECTING_INPUT.load(Ordering::Relaxed) {
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
@@ -115,22 +96,6 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         let is_ctrl_vk = vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL;
 
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            if dbl_ctrl_on {
-                if is_ctrl_vk {
-                    let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                    let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    if !alt_down && !shift_down {
-                        CTRL_CLEAN_DOWN.store(true, Ordering::Relaxed);
-                    } else {
-                        CTRL_CLEAN_DOWN.store(false, Ordering::Relaxed);
-                        CTRL_LAST_UP.store(0, Ordering::Relaxed);
-                    }
-                } else {
-                    // 按了任意其他键（如 Ctrl+C/V）即作废，防止误触双击 Ctrl
-                    CTRL_CLEAN_DOWN.store(false, Ordering::Relaxed);
-                    CTRL_LAST_UP.store(0, Ordering::Relaxed);
-                }
-            }
             if triple_on && vk == VK_SPACE {
                 let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -194,16 +159,6 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if is_ctrl_vk && CYCLE_ACTIVE.swap(false, Ordering::SeqCst) {
                 CYCLE_PRESS_COUNT.store(0, Ordering::SeqCst);
                 let _ = PostMessageW(Some(host), WM_APP_CLIP_CYCLE_COMMIT, WPARAM(0), LPARAM(0));
-            } else if dbl_ctrl_on && is_ctrl_vk && CTRL_CLEAN_DOWN.swap(false, Ordering::Relaxed) {
-                let now = GetTickCount64();
-                let prev = CTRL_LAST_UP.load(Ordering::Relaxed);
-                if prev > 0 && now.saturating_sub(prev) <= 380 {
-                    CTRL_LAST_UP.store(0, Ordering::Relaxed);
-                    // WPARAM(5) = HotkeyAction::Search (HK_SEARCH)
-                    let _ = PostMessageW(Some(host), WM_APP_TRIGGER_ACTION, WPARAM(5), LPARAM(0));
-                } else {
-                    CTRL_LAST_UP.store(now, Ordering::Relaxed);
-                }
             }
         }
 

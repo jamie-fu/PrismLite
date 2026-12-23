@@ -13,15 +13,13 @@ pub const HK_SCREENSHOT: i32 = 1;
 pub const HK_RECORD: i32 = 2;
 pub const HK_CLIPBOARD: i32 = 3;
 pub const HK_TRANSLATE: i32 = 4;
-pub const HK_SEARCH: i32 = 5;
 pub const HK_INPUT_TRANSLATE: i32 = 6;
 
-const ALL_IDS: [i32; 6] = [
+const ALL_IDS: [i32; 5] = [
     HK_SCREENSHOT,
     HK_RECORD,
     HK_CLIPBOARD,
     HK_TRANSLATE,
-    HK_SEARCH,
     HK_INPUT_TRANSLATE,
 ];
 
@@ -31,7 +29,6 @@ pub enum HotkeyAction {
     Record,
     Clipboard,
     Translate,
-    Search,
     InputTranslate,
 }
 
@@ -42,7 +39,6 @@ impl HotkeyAction {
             HK_RECORD => Some(Self::Record),
             HK_CLIPBOARD => Some(Self::Clipboard),
             HK_TRANSLATE => Some(Self::Translate),
-            HK_SEARCH => Some(Self::Search),
             HK_INPUT_TRANSLATE => Some(Self::InputTranslate),
             _ => None,
         }
@@ -50,7 +46,7 @@ impl HotkeyAction {
 }
 
 /// 将诸如 "F1"、"Alt+Space"、"Alt+T"、"Ctrl+Shift+A" 解析为 Win32 RegisterHotKey 参数；
-/// 若是 "Ctrl+V (连按换条)" 或 "双击 Ctrl" 等由低级钩子处理的模式则返回 None（不占全局热键）
+/// 若是 "Ctrl+V (连按换条)" 等由低级钩子处理的模式则返回 None（不占全局热键）
 pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let trimmed = spec.trim();
     if trimmed.is_empty()
@@ -155,7 +151,6 @@ pub fn rebind_all(hwnd: HWND, cfg: &HotkeyConfig, input_translate_enabled: bool)
         (HK_RECORD, "录屏", cfg.record.as_str()),
         (HK_CLIPBOARD, "剪切板", cfg.clipboard.as_str()),
         (HK_TRANSLATE, "快捷译文", cfg.translate.as_str()),
-        (HK_SEARCH, "快捷搜索", cfg.search.as_str()),
     ];
     if input_translate_enabled {
         bindings.push((

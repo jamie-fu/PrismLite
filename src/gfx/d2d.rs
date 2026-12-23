@@ -9,12 +9,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Imaging::IWICBitmap;
@@ -24,7 +24,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -44,6 +45,8 @@ pub struct D2dCanvas {
     pub font_title: IDWriteTextFormat,
     pub font_nav: IDWriteTextFormat,
     pub font_body: IDWriteTextFormat,
+    /// 单行正文格式：强制不换行并按像素宽度自动补省略号（…）
+    pub font_body_ellipsis: IDWriteTextFormat,
     pub font_body_medium: IDWriteTextFormat,
     pub font_small: IDWriteTextFormat,
     pub font_mono: IDWriteTextFormat,
@@ -145,6 +148,12 @@ impl D2dCanvas {
                 12.5,
                 true,
             )?;
+            let font_body_ellipsis = make_ellipsis_format(
+                &dwrite,
+                w!("Microsoft YaHei UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                12.5,
+            )?;
             let font_body_medium = make_format(
                 &dwrite,
                 w!("Microsoft YaHei UI"),
@@ -177,6 +186,7 @@ impl D2dCanvas {
                 font_title,
                 font_nav,
                 font_body,
+                font_body_ellipsis,
                 font_body_medium,
                 font_small,
                 font_mono,
@@ -243,6 +253,50 @@ impl D2dCanvas {
         unsafe {
             self.brush.SetColor(&color);
             self.rt.FillRectangle(&rect, &self.brush);
+        }
+    }
+
+    /// 多框聚光灯暗幕：用几何差集一次性挖空所有高亮框，框内保持 100% 原始清晰度像素且不重叠压暗
+    pub fn fill_spotlight_mask(&self, bounds: D2D_RECT_F, cutouts: &[D2D_RECT_F], color: D2D1_COLOR_F) {
+        if cutouts.is_empty() {
+            return;
+        }
+        unsafe {
+            let Ok(base) = self.factory.CreateRectangleGeometry(&bounds) else {
+                return;
+            };
+            let Ok(mut cur): Result<ID2D1Geometry> = base.cast() else {
+                return;
+            };
+            for hole in cutouts {
+                if hole.right <= hole.left + 1.0 || hole.bottom <= hole.top + 1.0 {
+                    continue;
+                }
+                let Ok(hole_geo) = self.factory.CreateRectangleGeometry(hole) else {
+                    continue;
+                };
+                let Ok(next_path) = self.factory.CreatePathGeometry() else {
+                    continue;
+                };
+                let Ok(sink) = next_path.Open() else {
+                    continue;
+                };
+                let combined = cur.CombineWithGeometry(
+                    &hole_geo,
+                    D2D1_COMBINE_MODE_EXCLUDE,
+                    None,
+                    0.25,
+                    &sink,
+                );
+                let _ = sink.Close();
+                if combined.is_ok() {
+                    if let Ok(next_geo) = next_path.cast::<ID2D1Geometry>() {
+                        cur = next_geo;
+                    }
+                }
+            }
+            self.brush.SetColor(&color);
+            self.rt.FillGeometry(&cur, &self.brush, None);
         }
     }
 
@@ -558,6 +612,26 @@ unsafe fn make_format(
         } else {
             DWRITE_WORD_WRAPPING_NO_WRAP
         })?;
+        Ok(fmt)
+    }
+}
+
+/// 创建单行不换行 + DirectWrite 原生字符级省略号（…）裁剪的文本格式
+unsafe fn make_ellipsis_format(
+    dwrite: &IDWriteFactory,
+    family: PCWSTR,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    size: f32,
+) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let fmt = make_format(dwrite, family, weight, size, false)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+        fmt.SetTrimming(&trimming, &sign)?;
         Ok(fmt)
     }
 }

@@ -42,7 +42,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_O, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Z,
+    VK_O, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_UP, VK_W, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -85,8 +85,17 @@ const FONT_SIZE_LEVELS: [i32; 4] = [14, 18, 24, 32];
 enum TbBtn {
     Rect,
     Ellipse,
+    ShapeGroup,
+    ShapeDropdown,
+    PickShapeRect,
+    PickShapeEllipse,
     Arrow,
     Brush,
+    StrokeGroup,
+    StrokeDropdown,
+    PickStrokeArrow,
+    PickStrokeBrush,
+    Spotlight,
     Mosaic,
     Text,
     Number,
@@ -97,6 +106,7 @@ enum TbBtn {
     FontSize(i32),
     Color(usize),
     Undo,
+    Redo,
     Pin,
     Scroll,
     Ocr,
@@ -110,8 +120,17 @@ impl TbBtn {
         match self {
             Self::Rect => "矩形标注",
             Self::Ellipse => "椭圆标注",
+            Self::ShapeGroup => "矩形 / 椭圆（点击切换）",
+            Self::ShapeDropdown => "展开矩形 / 椭圆菜单",
+            Self::PickShapeRect => "矩形",
+            Self::PickShapeEllipse => "椭圆",
             Self::Arrow => "箭头标注",
             Self::Brush => "画笔涂鸦",
+            Self::StrokeGroup => "箭头 / 画笔（点击切换）",
+            Self::StrokeDropdown => "展开箭头 / 画笔菜单",
+            Self::PickStrokeArrow => "箭头",
+            Self::PickStrokeBrush => "画笔",
+            Self::Spotlight => "聚光灯高亮（框内原图清晰，框外自动压暗）",
             Self::Mosaic => "马赛克打码",
             Self::Text => "文字标注（点击输入，拖动或方向键可调位置）",
             Self::Number => "序号圆标（点击自动递增 ①②③）",
@@ -132,6 +151,7 @@ impl TbBtn {
             Self::Color(4) => "纯黑",
             Self::Color(_) => "纯白",
             Self::Undo => "撤销 (Ctrl+Z)",
+            Self::Redo => "重做 (Ctrl+Y)",
             Self::Pin => "置顶贴图",
             Self::Scroll => "滚动长截图",
             Self::Ocr => "离线 OCR 识字 / 译文 (O)",
@@ -205,6 +225,10 @@ struct CaptureState {
     tb_hits: Vec<TbHit>,
     tb_box_dip: Option<D2D_RECT_F>,
     hover_btn: Option<TbBtn>,
+    shape_group_tool: ToolKind,
+    shape_menu_open: bool,
+    stroke_group_tool: ToolKind,
+    stroke_menu_open: bool,
     // 标注与原位文字输入
     ann: AnnotationStack,
     editing_text_idx: Option<usize>,
@@ -356,6 +380,10 @@ impl CaptureState {
             out[d_off..d_off + dst_stride]
                 .copy_from_slice(&self.screen_bgra[s_off..s_off + dst_stride]);
         }
+        // 预先规范化 Alpha=255，防止部分显卡/窗口抓屏的 32bpp 位图含 Alpha=0 在 PBGRA 离屏合成时发黑失真
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         if !self.ann.strokes.is_empty()
             && !composite_annotations_d2d(
                 &mut out,
@@ -390,11 +418,64 @@ impl CaptureState {
 
     fn handle_tb_click(&mut self, btn: TbBtn) {
         self.commit_text_edit();
+        if !matches!(
+            btn,
+            TbBtn::ShapeDropdown | TbBtn::PickShapeRect | TbBtn::PickShapeEllipse
+        ) {
+            self.shape_menu_open = false;
+        }
+        if !matches!(
+            btn,
+            TbBtn::StrokeDropdown | TbBtn::PickStrokeArrow | TbBtn::PickStrokeBrush
+        ) {
+            self.stroke_menu_open = false;
+        }
         match btn {
-            TbBtn::Rect => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Rect); }
-            TbBtn::Ellipse => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Ellipse); }
-            TbBtn::Arrow => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Arrow); }
-            TbBtn::Brush => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Brush); }
+            TbBtn::Rect => { self.selected_text_idx = None; self.shape_group_tool = ToolKind::Rect; toggle_tool(&mut self.ann.active_tool, ToolKind::Rect); }
+            TbBtn::Ellipse => { self.selected_text_idx = None; self.shape_group_tool = ToolKind::Ellipse; toggle_tool(&mut self.ann.active_tool, ToolKind::Ellipse); }
+            TbBtn::ShapeGroup => {
+                self.selected_text_idx = None;
+                toggle_tool(&mut self.ann.active_tool, self.shape_group_tool);
+            }
+            TbBtn::ShapeDropdown => {
+                self.shape_menu_open = !self.shape_menu_open;
+                self.stroke_menu_open = false;
+            }
+            TbBtn::PickShapeRect => {
+                self.selected_text_idx = None;
+                self.shape_group_tool = ToolKind::Rect;
+                self.ann.active_tool = ToolKind::Rect;
+                self.shape_menu_open = false;
+            }
+            TbBtn::PickShapeEllipse => {
+                self.selected_text_idx = None;
+                self.shape_group_tool = ToolKind::Ellipse;
+                self.ann.active_tool = ToolKind::Ellipse;
+                self.shape_menu_open = false;
+            }
+            TbBtn::Arrow => { self.selected_text_idx = None; self.stroke_group_tool = ToolKind::Arrow; toggle_tool(&mut self.ann.active_tool, ToolKind::Arrow); }
+            TbBtn::Brush => { self.selected_text_idx = None; self.stroke_group_tool = ToolKind::Brush; toggle_tool(&mut self.ann.active_tool, ToolKind::Brush); }
+            TbBtn::StrokeGroup => {
+                self.selected_text_idx = None;
+                toggle_tool(&mut self.ann.active_tool, self.stroke_group_tool);
+            }
+            TbBtn::StrokeDropdown => {
+                self.stroke_menu_open = !self.stroke_menu_open;
+                self.shape_menu_open = false;
+            }
+            TbBtn::PickStrokeArrow => {
+                self.selected_text_idx = None;
+                self.stroke_group_tool = ToolKind::Arrow;
+                self.ann.active_tool = ToolKind::Arrow;
+                self.stroke_menu_open = false;
+            }
+            TbBtn::PickStrokeBrush => {
+                self.selected_text_idx = None;
+                self.stroke_group_tool = ToolKind::Brush;
+                self.ann.active_tool = ToolKind::Brush;
+                self.stroke_menu_open = false;
+            }
+            TbBtn::Spotlight => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Spotlight); }
             TbBtn::Mosaic => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Mosaic); }
             TbBtn::Text => toggle_tool(&mut self.ann.active_tool, ToolKind::Text),
             TbBtn::Number => { self.selected_text_idx = None; toggle_tool(&mut self.ann.active_tool, ToolKind::Number); }
@@ -439,6 +520,9 @@ impl CaptureState {
                 if self.selected_text_idx.is_some_and(|i| i >= self.ann.strokes.len()) {
                     self.selected_text_idx = None;
                 }
+            }
+            TbBtn::Redo => {
+                self.ann.redo();
             }
             TbBtn::Pin => {
                 if let Some((w, h, bgra)) = self.crop_composited() {
@@ -627,6 +711,16 @@ impl CaptureState {
                     c.fill_rect(rect(sel_r, sel_t, w_dip, sel_b), mask_col);
                 }
 
+                // 先渲染多框叠加聚光灯暗幕（框内保留 100% 原始清晰度像素）
+                let spotlights = collect_spotlight_rects(&self.ann.strokes, scale, 0, 0);
+                if !spotlights.is_empty() {
+                    c.fill_spotlight_mask(
+                        rect(sel_l, sel_t, sel_r, sel_b),
+                        &spotlights,
+                        rgba(0x000000, 0.48),
+                    );
+                }
+
                 // 实时渲染抗锯齿矢量标注（含真实分块马赛克预览与原位文字光标）
                 for (i, s) in self.ann.strokes.iter().enumerate() {
                     let is_editing = self.editing_text_idx == Some(i);
@@ -743,6 +837,10 @@ impl CaptureState {
                     sel_b,
                     &self.ann,
                     self.hover_btn,
+                    self.shape_group_tool,
+                    self.shape_menu_open,
+                    self.stroke_group_tool,
+                    self.stroke_menu_open,
                     &self.toolbar_cfg,
                 );
                 new_tb_box = Some(tb_r);
@@ -1054,6 +1152,10 @@ pub fn start_session(
             tb_hits: Vec::new(),
             tb_box_dip: None,
             hover_btn: None,
+            shape_group_tool: ToolKind::Rect,
+            shape_menu_open: false,
+            stroke_group_tool: ToolKind::Arrow,
+            stroke_menu_open: false,
             ann: AnnotationStack::new(),
             editing_text_idx: None,
             selected_text_idx: None,
@@ -1251,7 +1353,13 @@ unsafe extern "system" fn capture_wnd_proc(
                 }
 
                 if vk == VK_ESCAPE.0 {
-                    if state.selected_text_idx.is_some() {
+                    if state.shape_menu_open || state.stroke_menu_open {
+                        state.shape_menu_open = false;
+                        state.stroke_menu_open = false;
+                        state.partial = false;
+                        state.dirty.clear();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    } else if state.selected_text_idx.is_some() {
                         state.selected_text_idx = None;
                         state.partial = false;
                         state.dirty.clear();
@@ -1306,10 +1414,20 @@ unsafe extern "system" fn capture_wnd_proc(
                 } else if vk == VK_Z.0
                     && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
                 {
-                    state.ann.undo();
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    if shift {
+                        state.ann.redo();
+                    } else {
+                        state.ann.undo();
+                    }
                     if state.selected_text_idx.is_some_and(|i| i >= state.ann.strokes.len()) {
                         state.selected_text_idx = None;
                     }
+                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                } else if vk == VK_Y.0
+                    && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                {
+                    state.ann.redo();
                     { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
                 } else if let Some((dx, dy)) = match vk {
                     x if x == VK_LEFT.0 || x == VK_A.0 => Some((-1i32, 0i32)),
@@ -1381,7 +1499,9 @@ unsafe extern "system" fn capture_wnd_proc(
                     { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
                 } else if state.has_sel {
                     state.has_sel = false;
-                    state.ann.strokes.clear();
+                    state.shape_menu_open = false;
+                    state.stroke_menu_open = false;
+                    state.ann.clear();
                     state.ann.active_tool = ToolKind::Select;
                     state.hover_btn = None;
                     { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
@@ -1399,6 +1519,13 @@ unsafe extern "system" fn capture_wnd_proc(
                     .tb_box_dip
                     .is_some_and(|r| pt_in_rect(x_dip, y_dip, r))
                 {
+                    if state.shape_menu_open || state.stroke_menu_open {
+                        state.shape_menu_open = false;
+                        state.stroke_menu_open = false;
+                        state.partial = false;
+                        state.dirty.clear();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     return LRESULT(0);
                 }
                 if state.has_sel && matches!(state.ann.active_tool, ToolKind::Text | ToolKind::Select) {
@@ -1440,7 +1567,23 @@ unsafe extern "system" fn capture_wnd_proc(
                     .tb_box_dip
                     .is_some_and(|r| pt_in_rect(x_dip, y_dip, r))
                 {
+                    if state.shape_menu_open || state.stroke_menu_open {
+                        state.shape_menu_open = false;
+                        state.stroke_menu_open = false;
+                        state.partial = false;
+                        state.dirty.clear();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     return LRESULT(0);
+                }
+
+                // 点击工具栏和下拉菜单之外时自动收起「矩形/椭圆」「箭头/画笔」菜单
+                if state.shape_menu_open || state.stroke_menu_open {
+                    state.shape_menu_open = false;
+                    state.stroke_menu_open = false;
+                    state.partial = false;
+                    state.dirty.clear();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
 
                 // 2. 8 手柄精确拖拽缩放（任何工具下拖角点都能微调选区！）
@@ -1480,7 +1623,7 @@ unsafe extern "system" fn capture_wnd_proc(
                     state.commit_text_edit();
                     if state.ann.active_tool == ToolKind::Text && in_sel {
                         state.selected_text_idx = None;
-                        state.ann.strokes.push(Stroke {
+                        state.ann.push_stroke(Stroke {
                             kind: ToolKind::Text,
                             color: state.ann.active_color,
                             thickness: state.ann.active_thickness,
@@ -1494,7 +1637,7 @@ unsafe extern "system" fn capture_wnd_proc(
                         state.editing_text_idx = Some(state.ann.strokes.len() - 1);
                     } else if state.ann.active_tool == ToolKind::Number && in_sel {
                         let num = state.ann.next_number();
-                        state.ann.strokes.push(Stroke {
+                        state.ann.push_stroke(Stroke {
                             kind: ToolKind::Number,
                             color: state.ann.active_color,
                             thickness: state.ann.active_thickness,
@@ -1511,7 +1654,7 @@ unsafe extern "system" fn capture_wnd_proc(
                         }
                     } else if state.ann.active_tool != ToolKind::Select {
                         state.drag_mode = DragMode::DrawingStroke;
-                        state.ann.strokes.push(Stroke {
+                        state.ann.push_stroke(Stroke {
                             kind: state.ann.active_tool,
                             color: state.ann.active_color,
                             thickness: state.ann.active_thickness,
@@ -1531,7 +1674,7 @@ unsafe extern "system" fn capture_wnd_proc(
                         };
                     } else {
                         state.selected_text_idx = None;
-                        state.ann.strokes.clear();
+                        state.ann.clear();
                         state.drag_mode = DragMode::Selecting;
                         state.sel_start = (x, y);
                         state.sel_rect = RECT {
@@ -1653,7 +1796,9 @@ unsafe extern "system" fn capture_wnd_proc(
                             if last.kind == ToolKind::Brush {
                                 last.points.push((x, y));
                             } else if last.points.len() >= 2 {
-                                *last.points.last_mut().unwrap() = (x, y);
+                                if let Some(p) = last.points.last_mut() {
+                                    *p = (x, y);
+                                }
                             } else {
                                 last.points.push((x, y));
                             }
@@ -1756,6 +1901,26 @@ unsafe extern "system" fn capture_wnd_proc(
                         state.editing_text_idx = Some(idx);
                     }
                     state.selected_text_idx = Some(idx);
+                } else if matches!(state.drag_mode, DragMode::DrawingStroke) {
+                    // 过滤单点误触或极小拖拽产生的无效图形，避免污染撤销栈
+                    let drop_empty = state.ann.strokes.last().is_some_and(|s| {
+                        matches!(
+                            s.kind,
+                            ToolKind::Rect
+                                | ToolKind::Ellipse
+                                | ToolKind::Arrow
+                                | ToolKind::Mosaic
+                                | ToolKind::Spotlight
+                        ) && (s.points.len() < 2
+                            || {
+                                let (x0, y0) = s.points[0];
+                                let (x1, y1) = s.points[s.points.len() - 1];
+                                (x1 - x0).abs() < 2 && (y1 - y0).abs() < 2
+                            })
+                    });
+                    if drop_empty {
+                        state.ann.strokes.pop();
+                    }
                 } else if matches!(state.drag_mode, DragMode::ResizingSel { .. }) {
                     state.sel_rect = state.normalized_sel();
                 }
@@ -1798,6 +1963,10 @@ fn draw_icon_toolbar(
     sel_b: f32,
     ann: &AnnotationStack,
     hover: Option<TbBtn>,
+    shape_group_tool: ToolKind,
+    shape_menu_open: bool,
+    stroke_group_tool: ToolKind,
+    stroke_menu_open: bool,
     tb_cfg: &ToolbarConfig,
 ) -> (D2D_RECT_F, Vec<TbHit>) {
     let is_visible = |id: &str| !tb_cfg.hidden_ids.iter().any(|h| h == id);
@@ -1808,32 +1977,43 @@ fn draw_icon_toolbar(
     };
     let gap = 3.0f32;
     let tb_h = btn_sz + 10.0;
+    let drop_w = 14.0f32;
+
+    // 矩形+椭圆、箭头+画笔 同时可见时，对称收纳为微信式「当前图标 + ⌄」下拉组合按钮
+    let show_rect = is_visible("rect");
+    let show_ellipse = is_visible("ellipse");
+    let group_shape = show_rect && show_ellipse;
+    let show_arrow = is_visible("arrow");
+    let show_pen = is_visible("pen");
+    let group_stroke = show_arrow && show_pen;
 
     // 动态计算实际可见工具栏精确宽度（与下方 cx 步进完全一致）
-    let draw_ids = [
-        ("rect", TbBtn::Rect, ann.active_tool == ToolKind::Rect),
-        ("ellipse", TbBtn::Ellipse, ann.active_tool == ToolKind::Ellipse),
-        ("arrow", TbBtn::Arrow, ann.active_tool == ToolKind::Arrow),
-        ("pen", TbBtn::Brush, ann.active_tool == ToolKind::Brush),
-        ("mosaic", TbBtn::Mosaic, ann.active_tool == ToolKind::Mosaic),
-        ("text", TbBtn::Text, ann.active_tool == ToolKind::Text),
-        ("number", TbBtn::Number, ann.active_tool == ToolKind::Number),
-        ("eraser", TbBtn::Eraser, ann.active_tool == ToolKind::Eraser),
-    ];
     let action_ids = [
         ("pin", TbBtn::Pin),
         ("scroll", TbBtn::Scroll),
         ("ocr", TbBtn::Ocr),
         ("save", TbBtn::Save),
     ];
-    let vis_draw = draw_ids.iter().filter(|(id, _, _)| is_visible(id)).count();
+    let mut calc_w = 7.0f32;
+    if group_shape {
+        calc_w += btn_sz + drop_w + gap;
+    } else if show_rect || show_ellipse {
+        calc_w += btn_sz + gap;
+    }
+    if group_stroke {
+        calc_w += btn_sz + drop_w + gap;
+    } else if show_arrow || show_pen {
+        calc_w += btn_sz + gap;
+    }
+    for id in ["spotlight", "mosaic", "text", "number", "eraser"] {
+        if is_visible(id) {
+            calc_w += btn_sz + gap;
+        }
+    }
     let vis_undo = is_visible("undo");
     let vis_act = action_ids.iter().filter(|(id, _)| is_visible(id)).count();
-
-    let mut calc_w = 7.0f32;
-    calc_w += vis_draw as f32 * (btn_sz + gap);
     if vis_undo {
-        calc_w += btn_sz + gap;
+        calc_w += (btn_sz + gap) * 2.0; // 撤销 + 重做
     }
     if vis_act > 0 {
         calc_w += 8.0 + vis_act as f32 * (btn_sz + gap);
@@ -1904,14 +2084,115 @@ fn draw_icon_toolbar(
         *cx += width + gap;
     };
 
-    // 1) 矢量标注工具图标（可配置显隐）
-    for &(id, btn, active) in &draw_ids {
+    // 1) 矢量标注工具图标（可配置显隐；矩形/椭圆 与 箭头/画笔 均可见时对称下拉收纳）
+    let draw_group_btn = |cx: &mut f32,
+                              hits: &mut Vec<TbHit>,
+                              main_btn: TbBtn,
+                              drop_btn: TbBtn,
+                              tool: ToolKind,
+                              icon_id: &str,
+                              open: bool|
+     -> D2D_RECT_F {
+        let group_w = btn_sz + drop_w;
+        let main_r = rect(*cx, cy, *cx + btn_sz, cy + btn_sz);
+        let drop_r = rect(main_r.right, cy, *cx + group_w, cy + btn_sz);
+        let full_r = rect(*cx, cy, *cx + group_w, cy + btn_sz);
+        let active = ann.active_tool == tool;
+        let h_main = hover == Some(main_btn);
+        let h_drop = hover == Some(drop_btn);
+
+        if active {
+            c.fill_rounded_rect(main_r, 7.0, accent_col);
+            if h_drop || open {
+                c.fill_rounded_rect(drop_r, 6.0, pal.rail_item_hover_bg);
+            }
+        } else if h_main || h_drop || open {
+            c.fill_rounded_rect(full_r, 7.0, pal.rail_item_hover_bg);
+        }
+
+        let main_col = if active {
+            rgb(0xFFFFFF)
+        } else if h_main {
+            pal.text_primary
+        } else {
+            pal.text_body
+        };
+        draw_capture_tool_icon(c, icon_id, main_r, main_col);
+
+        let chev_col = if h_drop || open {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let chx = (drop_r.left + drop_r.right) * 0.5 - 0.5;
+        let chy = (drop_r.top + drop_r.bottom) * 0.5;
+        if open {
+            c.draw_line(chx - 3.2, chy + 1.6, chx, chy - 1.8, 1.35, chev_col);
+            c.draw_line(chx, chy - 1.8, chx + 3.2, chy + 1.6, 1.35, chev_col);
+        } else {
+            c.draw_line(chx - 3.2, chy - 1.5, chx, chy + 1.8, 1.35, chev_col);
+            c.draw_line(chx, chy + 1.8, chx + 3.2, chy - 1.5, 1.35, chev_col);
+        }
+
+        hits.push(TbHit { rect: main_r, btn: main_btn });
+        hits.push(TbHit { rect: drop_r, btn: drop_btn });
+        *cx += group_w + gap;
+        full_r
+    };
+
+    let shape_group_rect = if group_shape {
+        let icon_id = if shape_group_tool == ToolKind::Ellipse { "ellipse" } else { "rect" };
+        Some(draw_group_btn(
+            &mut cx,
+            &mut hits,
+            TbBtn::ShapeGroup,
+            TbBtn::ShapeDropdown,
+            shape_group_tool,
+            icon_id,
+            shape_menu_open,
+        ))
+    } else {
+        if show_rect {
+            push_icon_btn(&mut cx, &mut hits, TbBtn::Rect, ann.active_tool == ToolKind::Rect, None, None, btn_sz);
+        } else if show_ellipse {
+            push_icon_btn(&mut cx, &mut hits, TbBtn::Ellipse, ann.active_tool == ToolKind::Ellipse, None, None, btn_sz);
+        }
+        None
+    };
+
+    let stroke_group_rect = if group_stroke {
+        let icon_id = if stroke_group_tool == ToolKind::Brush { "pen" } else { "arrow" };
+        Some(draw_group_btn(
+            &mut cx,
+            &mut hits,
+            TbBtn::StrokeGroup,
+            TbBtn::StrokeDropdown,
+            stroke_group_tool,
+            icon_id,
+            stroke_menu_open,
+        ))
+    } else {
+        if show_arrow {
+            push_icon_btn(&mut cx, &mut hits, TbBtn::Arrow, ann.active_tool == ToolKind::Arrow, None, None, btn_sz);
+        } else if show_pen {
+            push_icon_btn(&mut cx, &mut hits, TbBtn::Brush, ann.active_tool == ToolKind::Brush, None, None, btn_sz);
+        }
+        None
+    };
+
+    for &(id, btn, active) in &[
+        ("spotlight", TbBtn::Spotlight, ann.active_tool == ToolKind::Spotlight),
+        ("mosaic", TbBtn::Mosaic, ann.active_tool == ToolKind::Mosaic),
+        ("text", TbBtn::Text, ann.active_tool == ToolKind::Text),
+        ("number", TbBtn::Number, ann.active_tool == ToolKind::Number),
+        ("eraser", TbBtn::Eraser, ann.active_tool == ToolKind::Eraser),
+    ] {
         if is_visible(id) {
             push_icon_btn(&mut cx, &mut hits, btn, active, None, None, btn_sz);
         }
     }
 
-    // 2) 撤销
+    // 2) 撤销 / 重做
     if vis_undo {
         let undo_col = if ann.strokes.is_empty() {
             Some(pal.text_muted)
@@ -1919,6 +2200,12 @@ fn draw_icon_toolbar(
             None
         };
         push_icon_btn(&mut cx, &mut hits, TbBtn::Undo, false, undo_col, None, btn_sz);
+        let redo_col = if ann.redo_strokes.is_empty() {
+            Some(pal.text_muted)
+        } else {
+            None
+        };
+        push_icon_btn(&mut cx, &mut hits, TbBtn::Redo, false, redo_col, None, btn_sz);
     }
 
     // 3) 扩展功能图标组
@@ -1939,10 +2226,85 @@ fn draw_icon_toolbar(
     push_icon_btn(&mut cx, &mut hits, TbBtn::Cancel, false, Some(rgb(0xEF4444)), None, btn_sz);
     push_icon_btn(&mut cx, &mut hits, TbBtn::Confirm, false, None, Some(accent_col), btn_sz + 6.0);
 
-    // 5) 二级属性条：文字工具展示 B/I + 4 档字号 + 6 色板；其余标注工具展示 3 档线宽 + 6 色板
+    // 5) 下拉收纳菜单（「矩形/椭圆」或「箭头/画笔」，展开时避开二级属性条）
+    let active_menu: Option<(D2D_RECT_F, ToolKind, [(TbBtn, &str, &str, ToolKind); 2])> =
+        if group_shape && shape_menu_open {
+            shape_group_rect.map(|r| {
+                (
+                    r,
+                    shape_group_tool,
+                    [
+                        (TbBtn::PickShapeRect, "rect", "矩形", ToolKind::Rect),
+                        (TbBtn::PickShapeEllipse, "ellipse", "椭圆", ToolKind::Ellipse),
+                    ],
+                )
+            })
+        } else if group_stroke && stroke_menu_open {
+            stroke_group_rect.map(|r| {
+                (
+                    r,
+                    stroke_group_tool,
+                    [
+                        (TbBtn::PickStrokeArrow, "arrow", "箭头", ToolKind::Arrow),
+                        (TbBtn::PickStrokeBrush, "pen", "画笔", ToolKind::Brush),
+                    ],
+                )
+            })
+        } else {
+            None
+        };
+    let menu_shown = active_menu.is_some();
+    if let Some((anchor, cur_tool, items)) = active_menu {
+        let menu_w = 122.0f32;
+        let row_h = 36.0f32;
+        let menu_h = row_h * 2.0 + 10.0;
+        let mx = anchor.left.clamp(10.0, (w_dip - menu_w - 10.0).max(10.0));
+        let my = if place_below && y0 + tb_h + menu_h + 12.0 <= h_dip {
+            y0 + tb_h + 6.0
+        } else {
+            (y0 - menu_h - 6.0).max(8.0)
+        };
+        let menu_box = rect(mx, my, mx + menu_w, my + menu_h);
+        c.fill_rounded_rect(
+            rect(menu_box.left, menu_box.top + 2.0, menu_box.right, menu_box.bottom + 4.0),
+            10.0,
+            rgba(0x000000, 0.22),
+        );
+        c.fill_rounded_rect(menu_box, 9.0, pal.card_bg);
+        c.stroke_rounded_rect(menu_box, 9.0, 1.0, pal.card_border);
+
+        for (i, &(btn, icon_id, label, kind)) in items.iter().enumerate() {
+            let ry = my + 5.0 + i as f32 * row_h;
+            let rr = rect(mx + 5.0, ry, mx + menu_w - 5.0, ry + row_h - 2.0);
+            let is_sel = cur_tool == kind;
+            let is_hov = hover == Some(btn);
+            if is_hov {
+                c.fill_rounded_rect(rr, 7.0, pal.rail_item_hover_bg);
+            } else if is_sel {
+                c.fill_rounded_rect(rr, 7.0, pal.accent_soft_bg);
+            }
+            let col = if is_sel { accent_col } else { pal.text_primary };
+            draw_capture_tool_icon(c, icon_id, rect(rr.left + 4.0, rr.top, rr.left + 32.0, rr.bottom), col);
+            c.draw_text(
+                label,
+                &c.font_body,
+                rect(rr.left + 36.0, rr.top, rr.right - 8.0, rr.bottom),
+                col,
+                ALIGN_LEFT,
+                VALIGN_CENTER,
+            );
+            hits.push(TbHit { rect: rr, btn });
+        }
+    }
+
+    // 6) 二级属性条：文字工具展示 B/I + 4 档字号 + 6 色板；其余标注工具展示 3 档线宽 + 6 色板
     let sub_h = 34.0f32;
     let is_text = ann.active_tool == ToolKind::Text;
-    let show_sub = !matches!(ann.active_tool, ToolKind::Select | ToolKind::Eraser);
+    let show_sub = !menu_shown
+        && !matches!(
+            ann.active_tool,
+            ToolKind::Select | ToolKind::Eraser | ToolKind::Spotlight
+        );
     if show_sub {
         let left_w = if is_text {
             2.0 * 24.0 + 8.0 + FONT_SIZE_LEVELS.len() as f32 * 24.0
@@ -2065,22 +2427,44 @@ fn draw_icon_toolbar(
         }
     }
 
-    // 6) 鼠标悬停中文 Tooltip
+    // 7) 鼠标悬停中文 Tooltip
     if let Some(hbtn) = hover {
-        if let Some(hit) = hits.iter().find(|h| h.btn == hbtn) {
-            let label = hbtn.tooltip();
-            let tip_w = (label.chars().count() as f32 * 10.2 + 20.0).clamp(56.0, 240.0);
-            let tip_h = 24.0;
-            let cx_btn = (hit.rect.left + hit.rect.right) * 0.5;
-            let tx = (cx_btn - tip_w * 0.5).clamp(8.0, (w_dip - tip_w - 8.0).max(8.0));
-            let ty = if place_below && !show_sub && y0 + tb_h + tip_h + 10.0 <= h_dip {
-                y0 + tb_h + 6.0
-            } else {
-                (y0 - tip_h - 6.0).max(6.0)
-            };
-            let tip_r = rect(tx, ty, tx + tip_w, ty + tip_h);
-            c.fill_rounded_rect(tip_r, 6.0, rgba(0x18181B, 0.92));
-            c.draw_text(label, &c.font_small, tip_r, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
+        if !matches!(
+            hbtn,
+            TbBtn::PickShapeRect
+                | TbBtn::PickShapeEllipse
+                | TbBtn::PickStrokeArrow
+                | TbBtn::PickStrokeBrush
+        ) {
+            if let Some(hit) = hits.iter().find(|h| h.btn == hbtn) {
+                let label = if hbtn == TbBtn::ShapeGroup {
+                    if shape_group_tool == ToolKind::Ellipse {
+                        "椭圆标注（点击右侧箭头切换）"
+                    } else {
+                        "矩形标注（点击右侧箭头切换）"
+                    }
+                } else if hbtn == TbBtn::StrokeGroup {
+                    if stroke_group_tool == ToolKind::Brush {
+                        "画笔涂鸦（点击右侧箭头切换）"
+                    } else {
+                        "箭头标注（点击右侧箭头切换）"
+                    }
+                } else {
+                    hbtn.tooltip()
+                };
+                let tip_w = (label.chars().count() as f32 * 10.2 + 20.0).clamp(56.0, 240.0);
+                let tip_h = 24.0;
+                let cx_btn = (hit.rect.left + hit.rect.right) * 0.5;
+                let tx = (cx_btn - tip_w * 0.5).clamp(8.0, (w_dip - tip_w - 8.0).max(8.0));
+                let ty = if place_below && !show_sub && !menu_shown && y0 + tb_h + tip_h + 10.0 <= h_dip {
+                    y0 + tb_h + 6.0
+                } else {
+                    (y0 - tip_h - 6.0).max(6.0)
+                };
+                let tip_r = rect(tx, ty, tx + tip_w, ty + tip_h);
+                c.fill_rounded_rect(tip_r, 6.0, rgba(0x18181B, 0.92));
+                c.draw_text(label, &c.font_small, tip_r, rgb(0xFFFFFF), ALIGN_CENTER, VALIGN_CENTER);
+            }
         }
     }
 
@@ -2093,18 +2477,32 @@ fn draw_toolbar_glyph(c: &D2dCanvas, btn: TbBtn, r: D2D_RECT_F, col: D2D1_COLOR_
         TbBtn::Ellipse => "ellipse",
         TbBtn::Arrow => "arrow",
         TbBtn::Brush => "pen",
+        TbBtn::Spotlight => "spotlight",
         TbBtn::Mosaic => "mosaic",
         TbBtn::Text => "text",
         TbBtn::Number => "number",
         TbBtn::Eraser => "eraser",
         TbBtn::Undo => "undo",
+        TbBtn::Redo => "redo",
         TbBtn::Pin => "pin",
         TbBtn::Scroll => "scroll",
         TbBtn::Ocr => "ocr",
         TbBtn::Save => "save",
         TbBtn::Cancel => "cancel",
         TbBtn::Confirm => "confirm",
-        TbBtn::Color(_) | TbBtn::Thickness(_) | TbBtn::TextBold | TbBtn::TextItalic | TbBtn::FontSize(_) => return,
+        TbBtn::ShapeGroup
+        | TbBtn::ShapeDropdown
+        | TbBtn::PickShapeRect
+        | TbBtn::PickShapeEllipse
+        | TbBtn::StrokeGroup
+        | TbBtn::StrokeDropdown
+        | TbBtn::PickStrokeArrow
+        | TbBtn::PickStrokeBrush
+        | TbBtn::Color(_)
+        | TbBtn::Thickness(_)
+        | TbBtn::TextBold
+        | TbBtn::TextItalic
+        | TbBtn::FontSize(_) => return,
     };
     draw_capture_tool_icon(c, id, r, col);
 }
@@ -2122,14 +2520,32 @@ pub fn draw_capture_tool_icon(c: &D2dCanvas, id: &str, r: D2D_RECT_F, col: D2D1_
             c.stroke_ellipse(rect(cx - 6.8, cy - 5.2, cx + 6.8, cy + 5.2), 1.6, col);
         }
         "arrow" => {
-            c.draw_line(cx - 5.5, cy + 5.5, cx + 5.5, cy - 5.5, 1.7, col);
-            c.draw_line(cx + 5.5, cy - 5.5, cx, cy - 5.5, 1.7, col);
-            c.draw_line(cx + 5.5, cy - 5.5, cx + 5.5, cy, 1.7, col);
+            // 微信风精致舒展的斜向箭头图标
+            c.draw_line(cx - 5.5, cy + 5.5, cx + 5.0, cy - 5.0, 1.55, col);
+            c.draw_line(cx + 5.2, cy - 5.2, cx + 0.2, cy - 4.8, 1.55, col);
+            c.draw_line(cx + 5.2, cy - 5.2, cx + 4.8, cy - 0.2, 1.55, col);
         }
         "pen" => {
             c.draw_line(cx - 5.5, cy + 5.5, cx + 4.5, cy - 4.5, 2.2, col);
             c.draw_line(cx - 6.5, cy + 6.5, cx - 3.0, cy + 5.5, 1.5, col);
             c.draw_line(cx + 2.5, cy - 6.5, cx + 6.5, cy - 2.5, 1.6, col);
+        }
+        "spotlight" => {
+            // 聚光灯高亮图标：四角取景框 + 中心高亮小圆
+            let l = cx - 6.0;
+            let r = cx + 6.0;
+            let t = cy - 5.5;
+            let b = cy + 5.5;
+            let seg = 3.5;
+            c.draw_line(l, t, l + seg, t, 1.55, col);
+            c.draw_line(l, t, l, t + seg, 1.55, col);
+            c.draw_line(r, t, r - seg, t, 1.55, col);
+            c.draw_line(r, t, r, t + seg, 1.55, col);
+            c.draw_line(l, b, l + seg, b, 1.55, col);
+            c.draw_line(l, b, l, b - seg, 1.55, col);
+            c.draw_line(r, b, r - seg, b, 1.55, col);
+            c.draw_line(r, b, r, b - seg, 1.55, col);
+            c.fill_rounded_rect(rect(cx - 2.6, cy - 2.6, cx + 2.6, cy + 2.6), 2.6, col);
         }
         "mosaic" => {
             let cell = 4.2;
@@ -2183,6 +2599,14 @@ pub fn draw_capture_tool_icon(c: &D2dCanvas, id: &str, r: D2D_RECT_F, col: D2D1_
             c.draw_line(cx + 5.8, cy + 1.5, cx + 5.8, cy + 4.5, 1.6, col);
             c.draw_line(cx + 5.8, cy + 4.5, cx - 1.5, cy + 4.5, 1.6, col);
         }
+        "redo" => {
+            c.draw_line(cx + 6.0, cy - 1.5, cx - 2.5, cy - 1.5, 1.6, col);
+            c.draw_line(cx + 6.0, cy - 1.5, cx + 2.2, cy - 5.2, 1.6, col);
+            c.draw_line(cx + 6.0, cy - 1.5, cx + 2.2, cy + 2.2, 1.6, col);
+            c.draw_line(cx - 2.5, cy - 1.5, cx - 5.8, cy + 1.5, 1.6, col);
+            c.draw_line(cx - 5.8, cy + 1.5, cx - 5.8, cy + 4.5, 1.6, col);
+            c.draw_line(cx - 5.8, cy + 4.5, cx + 1.5, cy + 4.5, 1.6, col);
+        }
         "pin" => {
             c.draw_line(cx - 4.0, cy - 6.0, cx + 4.0, cy - 6.0, 1.7, col);
             c.draw_line(cx - 2.8, cy - 6.0, cx - 2.8, cy - 0.5, 1.4, col);
@@ -2227,6 +2651,27 @@ pub fn draw_capture_tool_icon(c: &D2dCanvas, id: &str, r: D2D_RECT_F, col: D2D1_
     }
 }
 
+/// 收集所有聚光灯高亮框（DIP 坐标），用于几何差集挖空
+fn collect_spotlight_rects(strokes: &[Stroke], scale: f32, ox: i32, oy: i32) -> Vec<D2D_RECT_F> {
+    strokes
+        .iter()
+        .filter(|s| s.kind == ToolKind::Spotlight && s.points.len() >= 2)
+        .filter_map(|s| {
+            let (x0, y0) = s.points[0];
+            let (x1, y1) = *s.points.last().unwrap();
+            let lx = (x0.min(x1) - ox) as f32 / scale;
+            let rx = (x0.max(x1) - ox) as f32 / scale;
+            let ty = (y0.min(y1) - oy) as f32 / scale;
+            let by = (y0.max(y1) - oy) as f32 / scale;
+            if rx >= lx + 2.0 && by >= ty + 2.0 {
+                Some(rect(lx, ty, rx, by))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// 使用 Direct2D + WIC 离屏渲染将标注以亚像素抗锯齿合成到裁剪后的 BGRA 缓冲（与预览 100% 一致）
 #[allow(clippy::too_many_arguments)]
 fn composite_annotations_d2d(
@@ -2261,10 +2706,20 @@ fn composite_annotations_d2d(
         ) else {
             return false;
         };
+        // 显式对齐 WIC 位图与 Direct2D 渲染目标的 DPI，确保高分屏标注导出清晰锐利、无缩放偏移
+        let _ = wic_bmp.SetResolution(dpi as f64, dpi as f64);
         let Ok(canvas) = D2dCanvas::from_wic_bitmap(&wic_bmp, dpi) else {
             return false;
         };
         canvas.rt.BeginDraw();
+        let spotlights = collect_spotlight_rects(strokes, scale, ox, oy);
+        if !spotlights.is_empty() {
+            canvas.fill_spotlight_mask(
+                rect(0.0, 0.0, w as f32 / scale, h as f32 / scale),
+                &spotlights,
+                rgba(0x000000, 0.48),
+            );
+        }
         for s in strokes {
             draw_stroke_d2d(&canvas, s, scale, screen_bgra, vw, vh, ox, oy, false, false);
         }
@@ -2333,30 +2788,66 @@ fn draw_stroke_d2d(
             );
         }
         ToolKind::Arrow if s.points.len() >= 2 => {
+            // 微信风丝滑渐宽燕尾箭头：细尖圆润起笔 -> 平滑渐宽杆身 -> 内凹燕尾 -> 饱满箭翼
             let ax = (s.points[0].0 - ox) as f32 / scale;
             let ay = (s.points[0].1 - oy) as f32 / scale;
             let bx = (s.points.last().unwrap().0 - ox) as f32 / scale;
             let by = (s.points.last().unwrap().1 - oy) as f32 / scale;
-            c.draw_line(ax, ay, bx, by, sw, col);
             let dx = bx - ax;
             let dy = by - ay;
-            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 2.0 {
+                return;
+            }
             let ux = dx / len;
             let uy = dy / len;
-            let head = 12.0f32;
-            let wing = 6.0f32;
-            let tri = [
+            let nx = -uy;
+            let ny = ux;
+
+            let k = match s.thickness {
+                1..=2 => 0.85f32,
+                3..=4 => 1.1f32,
+                _ => 1.45f32,
+            };
+            let head_len = (18.0 * k).min(len * 0.52).max(6.0);
+            let wing_w = head_len * 0.48;
+            let notch_len = head_len * 0.78;
+            let neck_w = (sw * 0.85).max(2.0).min(wing_w * 0.42);
+            let tail_w = (sw * 0.28).max(0.75).min(neck_w * 0.55);
+
+            let poly = [
+                D2D_POINT_2F {
+                    x: ax + nx * tail_w,
+                    y: ay + ny * tail_w,
+                },
+                D2D_POINT_2F {
+                    x: bx - ux * notch_len + nx * neck_w,
+                    y: by - uy * notch_len + ny * neck_w,
+                },
+                D2D_POINT_2F {
+                    x: bx - ux * head_len + nx * wing_w,
+                    y: by - uy * head_len + ny * wing_w,
+                },
                 D2D_POINT_2F { x: bx, y: by },
                 D2D_POINT_2F {
-                    x: bx - ux * head + uy * wing,
-                    y: by - uy * head - ux * wing,
+                    x: bx - ux * head_len - nx * wing_w,
+                    y: by - uy * head_len - ny * wing_w,
                 },
                 D2D_POINT_2F {
-                    x: bx - ux * head - uy * wing,
-                    y: by - uy * head + ux * wing,
+                    x: bx - ux * notch_len - nx * neck_w,
+                    y: by - uy * notch_len - ny * neck_w,
+                },
+                D2D_POINT_2F {
+                    x: ax - nx * tail_w,
+                    y: ay - ny * tail_w,
                 },
             ];
-            c.fill_polygon(&tri, col);
+            c.fill_rounded_rect(
+                rect(ax - tail_w, ay - tail_w, ax + tail_w, ay + tail_w),
+                tail_w,
+                col,
+            );
+            c.fill_polygon(&poly, col);
         }
         ToolKind::Brush if s.points.len() >= 2 => {
             for seg in s.points.windows(2) {
@@ -2369,6 +2860,22 @@ fn draw_stroke_d2d(
                     col,
                 );
             }
+        }
+        ToolKind::Spotlight if s.points.len() >= 2 => {
+            // 聚光灯高亮框本体已在 fill_spotlight_mask 挖空，这里仅描一圈克制的细亮白边框
+            let (x0, y0) = s.points[0];
+            let (x1, y1) = *s.points.last().unwrap();
+            c.stroke_rounded_rect(
+                rect(
+                    (x0.min(x1) - ox) as f32 / scale,
+                    (y0.min(y1) - oy) as f32 / scale,
+                    (x0.max(x1) - ox) as f32 / scale,
+                    (y0.max(y1) - oy) as f32 / scale,
+                ),
+                2.0,
+                1.2,
+                rgba(0xFFFFFF, 0.78),
+            );
         }
         ToolKind::Mosaic if s.points.len() >= 2 => {
             let (x0, y0) = s.points[0];

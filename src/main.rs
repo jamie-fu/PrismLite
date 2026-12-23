@@ -1,6 +1,6 @@
 //! SnowAirLite 主入口（对齐 v4「雪棱轻玻」设计蓝图与交互原型）
 //! - 闲时仅常驻 HWND_MESSAGE 隐藏消息窗口、托盘图标、全局热键、剪贴板监听与 1s 护眼心跳（目标 2–5 MB）
-//! - 所有 UI 窗口（控制面板 / 剪切板浮层 / 护眼预告卡 / 护眼毛玻璃遮罩 / 秒搜框 / 截图层 / 录屏条 / 译文浮层）
+//! - 所有 UI 窗口（控制面板 / 剪切板浮层 / 护眼预告卡 / 护眼毛玻璃遮罩 / 截图层 / 录屏条 / 译文浮层）
 //!   均按需创建、关闭即 DestroyWindow + Drop COM/GPU 资源，并在闲置 1.5s 后克制回收工作集
 
 #![windows_subsystem = "windows"]
@@ -20,13 +20,13 @@ use crate::core::lifecycle::{
     WM_APP_HISTORY_MUTATED, WM_APP_INPUT_TRANSLATE, WM_APP_OCR_CLOSED, WM_APP_OCR_COPY_TEXT,
     WM_APP_OCR_READY, WM_APP_PIN_ACTION, WM_APP_PREVIEW_EYECARE, WM_APP_RECORD_CLOSED,
     WM_APP_RECORD_SAVED,
-    WM_APP_SEARCH_CLOSED, WM_APP_SEARCH_COPY_PATH, WM_APP_SETTINGS_CLOSED, WM_APP_SHOW_SETTINGS,
+    WM_APP_SETTINGS_CLOSED, WM_APP_SHOW_SETTINGS,
     WM_APP_SUSPEND_HOTKEYS, WM_APP_TRAY, WM_APP_TRIGGER_ACTION, current_working_set_mb,
     init_dpi_awareness, trim_working_set,
 };
 use crate::core::tray::{
     CMD_CHECK_UPDATE, CMD_CLIPBOARD, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RECORD, CMD_SCREENSHOT,
-    CMD_SEARCH, CMD_TOGGLE_BLUELIGHT, CMD_TOGGLE_EYECARE_PAUSE, CMD_TRANSLATE, TrayIcon,
+    CMD_TOGGLE_BLUELIGHT, CMD_TOGGLE_EYECARE_PAUSE, CMD_TRANSLATE, TrayIcon,
 };
 use crate::gfx::wic;
 use windows::Win32::Foundation::POINT;
@@ -51,14 +51,10 @@ use crate::modules::eyecare::scheduler::{EyeCareScheduler, SchedulerTick};
 use crate::modules::ocr_translate::popup::{self as ocr_popup, OcrPopupPayload};
 use crate::modules::ocr_translate::{input_replace, overlay, qr, translator, winrt_ocr};
 use crate::modules::record;
-use crate::modules::search::mft_usn;
-use crate::modules::search::mmap_index::MmapIndex;
-use crate::modules::search::spotlight;
 use crate::ui::settings::{NavTab, SettingsShared};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
 use std::thread;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{
@@ -87,7 +83,6 @@ struct HostState {
     clip_popup_hwnd: Option<HWND>,
     eye_preview_hwnd: Option<HWND>,
     eye_mask_hwnd: Option<HWND>,
-    spotlight_hwnd: Option<HWND>,
     capture_hwnd: Option<HWND>,
     record_hwnd: Option<HWND>,
     ocr_popup_hwnd: Option<HWND>,
@@ -101,29 +96,15 @@ struct HostState {
     eye_paused_shared: Rc<Cell<bool>>,
     sunset_offset_shared: Rc<Cell<u32>>,
     sunset_demo_shared: Rc<Cell<bool>>,
-    // M4 极速搜索 mmap 索引（冷页由 OS 自动换出）
-    search_index: Arc<RwLock<Option<MmapIndex>>>,
-    last_search_mode: String,
-    last_search_enabled: bool,
     // 本次会话录屏历史摘要 (显示标题, 文件路径)
     recent_recordings: Rc<RefCell<Vec<(String, String)>>>,
 }
 
 impl HostState {
-    fn data_dir(&self) -> PathBuf {
-        self.config
-            .borrow()
-            .active_config_path()
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-
     fn settings_shared(&self) -> SettingsShared {
         SettingsShared {
             config: self.config.clone(),
             clip_ring: self.clip_ring.clone(),
-            search_index: self.search_index.clone(),
             eye_remaining_sec: self.eye_remaining_shared.clone(),
             eye_paused: self.eye_paused_shared.clone(),
             sunset_offset_k: self.sunset_offset_shared.clone(),
@@ -137,7 +118,6 @@ impl HostState {
             || self.clip_popup_hwnd.is_some()
             || self.eye_preview_hwnd.is_some()
             || self.eye_mask_hwnd.is_some()
-            || self.spotlight_hwnd.is_some()
             || self.capture_hwnd.is_some()
             || self.record_hwnd.is_some()
             || self.ocr_popup_hwnd.is_some()
@@ -174,29 +154,6 @@ impl HostState {
         self.gamma.sync_from_config(&cfg.eye_care, offset, bypass);
     }
 
-    fn rebuild_search_index_async(&mut self) {
-        let cfg = self.config.borrow().clone();
-        self.last_search_enabled = cfg.quick_search.enabled;
-        self.last_search_mode = cfg.quick_search.index_mode.clone();
-
-        if !cfg.quick_search.enabled {
-            if let Ok(mut w) = self.search_index.write() {
-                *w = None;
-            }
-            return;
-        }
-
-        let base_dir = self.data_dir();
-        let mode = cfg.quick_search.index_mode;
-        let slot = self.search_index.clone();
-        thread::spawn(move || {
-            let built = mft_usn::build_and_open_index(&base_dir, &mode);
-            if let Ok(mut w) = slot.write() {
-                *w = built;
-            }
-        });
-    }
-
     fn apply_config_update(&mut self) {
         let cfg = self.config.borrow().clone();
         let conflicts = hotkey::rebind_all(self.hwnd, &cfg.hotkeys, cfg.input_translate.enabled);
@@ -211,20 +168,12 @@ impl HostState {
             cfg.features.ctrl_v_cycle_enabled && cfg.hotkeys.clipboard.contains("连按");
         let use_triple_space =
             cfg.input_translate.enabled && cfg.input_translate.triple_space_trigger;
-        let use_dbl_ctrl = cfg.quick_search.enabled && cfg.hotkeys.search.contains("双击");
         if let Some(hook) = &self.ctrl_v_hook {
-            hook.set_enabled(use_ctrl_v_cycle, use_triple_space, use_dbl_ctrl);
+            hook.set_enabled(use_ctrl_v_cycle, use_triple_space);
         }
 
         // 同步硬件防蓝光与日落渐暖 LUT
         self.sync_eyecare_shared_cells();
-
-        // 搜索档位变化时重建 mmap 索引
-        if cfg.quick_search.enabled != self.last_search_enabled
-            || cfg.quick_search.index_mode != self.last_search_mode
-        {
-            self.rebuild_search_index_async();
-        }
 
         if let Some(tray) = &self.tray {
             tray.update_tooltip(&cfg);
@@ -249,26 +198,13 @@ impl HostState {
                         self.hwnd,
                         &mut self.clip_popup_hwnd,
                         ring.entries(),
+                        ring.cache_dir(),
                         ring.capacity(),
                         0,
                         &cfg.theme,
                         true,
                     );
                 }
-            }
-            HotkeyAction::Search => {
-                if !cfg.quick_search.enabled {
-                    if let Some(t) = &self.tray {
-                        t.show_balloon("快捷搜索已关闭", "请在「棱光 PrismLite」设置中重新启用。");
-                    }
-                    return;
-                }
-                spotlight::toggle_open(
-                    self.hwnd,
-                    &mut self.spotlight_hwnd,
-                    self.search_index.clone(),
-                    &cfg.theme,
-                );
             }
             HotkeyAction::Screenshot => {
                 // 若控制面板正开着，先自动销毁避让 160ms 避免把自己拍进截图
@@ -504,7 +440,6 @@ impl HostState {
             CMD_CHECK_UPDATE => self.open_settings(Some(NavTab::Features)),
             CMD_SCREENSHOT => self.dispatch_action(HotkeyAction::Screenshot),
             CMD_RECORD => self.dispatch_action(HotkeyAction::Record),
-            CMD_SEARCH => self.dispatch_action(HotkeyAction::Search),
             CMD_CLIPBOARD => self.open_settings(Some(NavTab::History)),
             CMD_TRANSLATE => self.open_settings(Some(NavTab::Translate)),
             CMD_TOGGLE_BLUELIGHT => {
@@ -554,9 +489,6 @@ impl HostState {
                 clip_popup::close(&mut self.clip_popup_hwnd);
                 eye_preview::close(&mut self.eye_preview_hwnd);
                 eye_mask::close(&mut self.eye_mask_hwnd);
-                if let Some(w) = self.spotlight_hwnd.take() {
-                    let _ = DestroyWindow(w);
-                }
                 if let Some(w) = self.capture_hwnd.take() {
                     let _ = DestroyWindow(w);
                 }
@@ -617,9 +549,6 @@ fn main() {
         };
         let _ = RegisterClassExW(&wc);
 
-        let initial_search_mode = config.borrow().quick_search.index_mode.clone();
-        let initial_search_enabled = config.borrow().quick_search.enabled;
-
         let state = Box::new(HostState {
             hwnd: HWND::default(),
             config: config.clone(),
@@ -628,7 +557,6 @@ fn main() {
             clip_popup_hwnd: None,
             eye_preview_hwnd: None,
             eye_mask_hwnd: None,
-            spotlight_hwnd: None,
             capture_hwnd: None,
             record_hwnd: None,
             ocr_popup_hwnd: None,
@@ -640,9 +568,6 @@ fn main() {
             eye_paused_shared: Rc::new(Cell::new(false)),
             sunset_offset_shared: Rc::new(Cell::new(0)),
             sunset_demo_shared: Rc::new(Cell::new(false)),
-            search_index: Arc::new(RwLock::new(None)),
-            last_search_mode: initial_search_mode,
-            last_search_enabled: initial_search_enabled,
             recent_recordings: Rc::new(RefCell::new(Vec::new())),
         });
         let state_ptr = Box::into_raw(state);
@@ -678,17 +603,11 @@ fn main() {
             cfg_snap.features.ctrl_v_cycle_enabled && cfg_snap.hotkeys.clipboard.contains("连按");
         let use_triple =
             cfg_snap.input_translate.enabled && cfg_snap.input_translate.triple_space_trigger;
-        let use_dbl_ctrl =
-            cfg_snap.quick_search.enabled && cfg_snap.hotkeys.search.contains("双击");
-        (*state_ptr).ctrl_v_hook =
-            Some(CtrlVCycleHook::install(hwnd, use_cycle, use_triple, use_dbl_ctrl));
+        (*state_ptr).ctrl_v_hook = Some(CtrlVCycleHook::install(hwnd, use_cycle, use_triple));
 
         // 绑定热键、同步防蓝光并启动 1 秒极轻护眼心跳
         (*state_ptr).apply_config_update();
         let _ = SetTimer(Some(hwnd), TIMER_EYECARE_1S_ID, 1000, None);
-
-        // 后台构建紧凑 mmap 文件索引
-        (*state_ptr).rebuild_search_index_async();
 
         if !silent_start {
             (*state_ptr).open_settings(None);
@@ -753,6 +672,7 @@ unsafe extern "system" fn host_wnd_proc(
                             hwnd,
                             &mut state.clip_popup_hwnd,
                             ring.entries(),
+                            ring.cache_dir(),
                             ring.capacity(),
                             0,
                             &theme,
@@ -785,6 +705,7 @@ unsafe extern "system" fn host_wnd_proc(
                         hwnd,
                         &mut state.clip_popup_hwnd,
                         ring.entries(),
+                        ring.cache_dir(),
                         ring.capacity(),
                         0,
                         &theme,
@@ -813,6 +734,7 @@ unsafe extern "system" fn host_wnd_proc(
                         hwnd,
                         &mut state.clip_popup_hwnd,
                         ring.entries(),
+                        ring.cache_dir(),
                         cap,
                         slot_idx,
                         &theme,
@@ -845,6 +767,7 @@ unsafe extern "system" fn host_wnd_proc(
                             hwnd,
                             &mut state.clip_popup_hwnd,
                             ring.entries(),
+                            ring.cache_dir(),
                             ring.capacity(),
                             idx.min(ring.len().saturating_sub(1)),
                             &theme,
@@ -887,6 +810,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 hwnd,
                                 &mut state.clip_popup_hwnd,
                                 ring.entries(),
+                                ring.cache_dir(),
                                 ring.capacity(),
                                 0,
                                 &theme,
@@ -980,22 +904,6 @@ unsafe extern "system" fn host_wnd_proc(
                                 "已恢复正常色温"
                             },
                         );
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_APP_SEARCH_CLOSED => {
-                state.spotlight_hwnd = None;
-                state.schedule_idle_trim_if_quiet();
-                LRESULT(0)
-            }
-            WM_APP_SEARCH_COPY_PATH => {
-                if wparam.0 != 0 {
-                    let path = Box::from_raw(wparam.0 as *mut String);
-                    let _ = write_unicode_text(&path);
-                    state.clip_ring.borrow_mut().push_text(&path);
-                    if let Some(sw) = state.settings_hwnd {
-                        ui::settings::refresh_live(sw, &state.config.borrow().theme);
                     }
                 }
                 LRESULT(0)
