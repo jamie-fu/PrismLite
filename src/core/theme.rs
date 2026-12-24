@@ -1,5 +1,5 @@
 //! 系统浅/深色主题监听与全局唯一主题强调色（accent_theme）引擎
-//! - 提供 4 套独立于浅/深色模式的克制配色：石墨曜黑（默认）/ 青釉松石 / 烟靛灰紫 / 经典钴蓝
+//! - 提供 4 套独立于浅/深色模式的克制配色：经典钴蓝（默认）/ 石墨曜黑 / 青釉松石 / 烟靛灰紫
 //! - 除语义危险红（danger）外，常规控件/开关/滑块/选框统一跟随当前强调色
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -90,21 +90,21 @@ impl Palette {
         segment_active: rgb(0xFFFFFF),
         control_bg: rgb(0xF4F4F6),
         control_border: rgba(0x18181B, 0.11),
-        control_hover_border: rgb(0x18181B),
+        control_hover_border: rgb(0x2558B8),
         text_primary: rgb(0x18181B),
         text_body: rgb(0x3F3F46),
         text_secondary: rgb(0x52525B),
         text_muted: rgb(0x71717A),
-        accent: rgb(0x18181B),
-        accent_hover: rgb(0x27272A),
-        accent_blade2: rgb(0x63636B),
-        accent_soft_bg: rgba(0x18181B, 0.07),
+        accent: rgb(0x2558B8),
+        accent_hover: rgb(0x1E4799),
+        accent_blade2: rgb(0x5E8BE0),
+        accent_soft_bg: rgba(0x2558B8, 0.09),
         sage: rgb(0x15803D),
         amber: rgb(0xC87D20),
         amber_soft_bg: rgba(0xC87D20, 0.11),
         danger: rgb(0xDC2626),
         switch_off: rgba(0x18181B, 0.16),
-        primary_btn_bg: rgb(0x18181B),
+        primary_btn_bg: rgb(0x2558B8),
         primary_btn_fg: rgb(0xFFFFFF),
         source_bubble_bg: rgb(0x18181B),
     };
@@ -124,22 +124,22 @@ impl Palette {
         segment_active: rgb(0x2C2C32),
         control_bg: rgb(0x232327),
         control_border: rgba(0xFFFFFF, 0.12),
-        control_hover_border: rgb(0xE4E4E7),
+        control_hover_border: rgb(0x689BF2),
         text_primary: rgb(0xF4F4F5),
         text_body: rgb(0xD4D4D8),
         text_secondary: rgb(0xA1A1AA),
         text_muted: rgb(0x71717A),
-        accent: rgb(0xF4F4F5),
-        accent_hover: rgb(0xE4E4E7),
-        accent_blade2: rgb(0x8E8E98),
-        accent_soft_bg: rgba(0xFFFFFF, 0.09),
+        accent: rgb(0x689BF2),
+        accent_hover: rgb(0x82AEF5),
+        accent_blade2: rgb(0x93B8F7),
+        accent_soft_bg: rgba(0x689BF2, 0.15),
         sage: rgb(0x22C55E),
         amber: rgb(0xE2A14B),
         amber_soft_bg: rgba(0xE2A14B, 0.16),
         danger: rgb(0xEF4444),
         switch_off: rgba(0xFFFFFF, 0.16),
-        primary_btn_bg: rgb(0xE4E4E7),
-        primary_btn_fg: rgb(0x18181B),
+        primary_btn_bg: rgb(0x689BF2),
+        primary_btn_fg: rgb(0x101624),
         source_bubble_bg: rgb(0x27272A),
     };
 }
@@ -166,16 +166,16 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
-/// 当前全局激活的主题配色编码：0=ink（石墨曜黑）, 1=teal（青釉松石）, 2=indigo（烟靛灰紫）, 3=blue（经典钴蓝）
-static ACTIVE_ACCENT: AtomicU8 = AtomicU8::new(0);
+/// 当前全局激活的主题配色编码：0=ink（石墨曜黑）, 1=teal（青釉松石）, 2=indigo（烟靛灰紫）, 3=blue（经典钴蓝，默认）
+static ACTIVE_ACCENT: AtomicU8 = AtomicU8::new(3);
 
 /// 将配置名称转换为内部编码
 pub fn accent_code_from_name(name: &str) -> u8 {
     match name {
+        "ink" => 0,
         "teal" => 1,
         "indigo" => 2,
-        "blue" => 3,
-        _ => 0,
+        _ => 3,
     }
 }
 
@@ -198,6 +198,23 @@ pub fn accent_colors(
     D2D1_COLOR_F,
 ) {
     match (code, dark) {
+        // 0: 石墨曜黑
+        (0, false) => (
+            rgb(0x18181B),
+            rgb(0x27272A),
+            rgb(0x63636B),
+            rgba(0x18181B, 0.07),
+            rgb(0x18181B),
+            rgb(0xFFFFFF),
+        ),
+        (0, true) => (
+            rgb(0xF4F4F5),
+            rgb(0xE4E4E7),
+            rgb(0x8E8E98),
+            rgba(0xFFFFFF, 0.09),
+            rgb(0xE4E4E7),
+            rgb(0x18181B),
+        ),
         // 1: 青釉松石（护眼）
         (1, false) => (
             rgb(0x0F766E),
@@ -232,8 +249,8 @@ pub fn accent_colors(
             rgb(0x9188CF),
             rgb(0x141220),
         ),
-        // 3: 经典钴蓝
-        (3, false) => (
+        // 3: 经典钴蓝（默认）
+        (_, false) => (
             rgb(0x2558B8),
             rgb(0x1E4799),
             rgb(0x5E8BE0),
@@ -241,30 +258,13 @@ pub fn accent_colors(
             rgb(0x2558B8),
             rgb(0xFFFFFF),
         ),
-        (3, true) => (
+        (_, true) => (
             rgb(0x689BF2),
             rgb(0x82AEF5),
             rgb(0x93B8F7),
             rgba(0x689BF2, 0.15),
             rgb(0x689BF2),
             rgb(0x101624),
-        ),
-        // 0: 石墨曜黑（默认推荐）
-        (_, false) => (
-            rgb(0x18181B),
-            rgb(0x27272A),
-            rgb(0x63636B),
-            rgba(0x18181B, 0.07),
-            rgb(0x18181B),
-            rgb(0xFFFFFF),
-        ),
-        (_, true) => (
-            rgb(0xF4F4F5),
-            rgb(0xE4E4E7),
-            rgb(0x8E8E98),
-            rgba(0xFFFFFF, 0.09),
-            rgb(0xE4E4E7),
-            rgb(0x18181B),
         ),
     }
 }

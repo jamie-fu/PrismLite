@@ -114,7 +114,7 @@ impl Default for AppConfig {
             launch_at_startup: false,
             translate_engine: "microsoft".to_string(),
             theme: "system".to_string(),
-            accent_theme: "ink".to_string(),
+            accent_theme: "blue".to_string(),
             portable_mode: false,
             clipboard_capacity: 5,
             eye_care: EyeCareConfig {

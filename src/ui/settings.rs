@@ -1161,10 +1161,10 @@ impl SettingsState {
                 {
                     let mut cfg = self.shared.config.borrow_mut();
                     cfg.theme = "system".to_string();
-                    cfg.accent_theme = "ink".to_string();
+                    cfg.accent_theme = "blue".to_string();
                     cfg.toolbar = Default::default();
                 }
-                set_active_accent("ink");
+                set_active_accent("blue");
                 self.save_and_notify("外观主题与截图工具栏已恢复默认");
             }
             HitAction::SetThemeLight => {
@@ -1201,10 +1201,10 @@ impl SettingsState {
             }
             HitAction::SetAccentTheme(code) => {
                 let (key, label) = match code {
+                    0 => ("ink", "石墨曜黑"),
                     1 => ("teal", "青釉松石（护眼）"),
                     2 => ("indigo", "烟靛灰紫（独特）"),
-                    3 => ("blue", "经典钴蓝"),
-                    _ => ("ink", "石墨曜黑（推荐）"),
+                    _ => ("blue", "经典钴蓝（默认）"),
                 };
                 self.shared.config.borrow_mut().accent_theme = key.to_string();
                 set_active_accent(key);
@@ -3227,10 +3227,10 @@ fn draw_tab_appearance(
     );
 
     let accent_opts = [
-        (0u8, "ink", "石墨曜黑", "推荐"),
+        (3u8, "blue", "经典钴蓝", "默认"),
+        (0u8, "ink", "石墨曜黑", "极简"),
         (1u8, "teal", "青釉松石", "护眼"),
         (2u8, "indigo", "烟靛灰紫", "独特"),
-        (3u8, "blue", "经典钴蓝", "经典"),
     ];
     for (i, (code, key, lbl, tag)) in accent_opts.iter().enumerate() {
         let bx = x + 16.0 + i as f32 * (cw4 + gap);

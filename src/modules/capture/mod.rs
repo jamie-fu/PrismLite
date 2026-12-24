@@ -214,15 +214,7 @@ struct CaptureState {
     sel_start: (i32, i32),
     sel_rect: RECT,
     cursor_px: (i32, i32),
-    /// 局部重绘与 60fps 帧率合并状态：彻底避免高回报率鼠标在软件 D2D 上触发消息风暴/假死
-    partial: bool,
-    force_full: bool,
-    dirty: Vec<RECT>,
-    have_frame: bool,
-    painted_cur: (i32, i32),
-    painted_sel: RECT,
-    painted_has_sel: bool,
-    painted_selecting: bool,
+    /// 自适应喘息节流状态：既防止高回报率鼠标引发消息风暴/假死，又每帧完整绘制杜绝十字线重影
     last_paint: std::time::Instant,
     last_paint_dur_ms: u128,
     timer_pending: bool,
@@ -625,26 +617,17 @@ impl CaptureState {
                 return;
             }
         }
-        unsafe {
-            self.partial = false; let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.request_paint_now();
     }
 
     /// 自适应喘息节流重绘（供高频 WM_MOUSEMOVE 使用）
-    /// - 目标间隔 >= max(16ms, 上帧耗时×2)，始终保留至少一半 CPU 时间给键盘 Esc / 点击 / 松手
-    /// - 返回 true 表示已超过 120ms 仍被输入饥饿，调用方应在释放 &mut self 借用后同步 UpdateWindow
-    fn request_paint(&mut self, partial: bool) -> bool {
-        if !partial {
-            self.force_full = true;
-            self.partial = false;
-            self.dirty.clear();
-        } else if !self.force_full {
-            self.partial = true;
-        }
-        let min_interval = 16u128.max(self.last_paint_dur_ms.saturating_mul(2)).min(120);
+    /// - 目标间隔 >= max(8ms, 上帧耗时×2)，60Hz/120Hz 紧跟鼠标不掉帧不拖尾，同时始终保留 >=50% CPU 喘息
+    /// - 返回 true 表示已超过 100ms 仍被输入饥饿，调用方应在释放 &mut self 借用后同步 UpdateWindow
+    fn request_paint(&mut self) -> bool {
+        let min_interval = 8u128.max(self.last_paint_dur_ms.saturating_mul(2)).min(100);
         let elapsed = self.last_paint.elapsed().as_millis();
         unsafe {
-            if elapsed >= 120 {
+            if elapsed >= 100 {
                 if self.timer_pending {
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), 77);
                     self.timer_pending = false;
@@ -657,7 +640,7 @@ impl CaptureState {
             } else {
                 if !self.timer_pending {
                     self.timer_pending = true;
-                    let wait_ms = (min_interval - elapsed).clamp(4, 120) as u32;
+                    let wait_ms = (min_interval - elapsed).clamp(4, 100) as u32;
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), 77, wait_ms, None);
                 }
                 false
@@ -672,9 +655,6 @@ impl CaptureState {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), 77);
                 self.timer_pending = false;
             }
-            self.force_full = true;
-            self.partial = false;
-            self.dirty.clear();
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -693,97 +673,22 @@ impl CaptureState {
         let sel_b = sel.bottom as f32 / scale;
         let sel_w_px = sel.right - sel.left;
         let sel_h_px = sel.bottom - sel.top;
-        let is_selecting = matches!(self.drag_mode, DragMode::Selecting);
 
         let mut new_hits = Vec::with_capacity(20);
         let mut new_tb_box: Option<D2D_RECT_F> = None;
 
         let hint_hw = if self.purpose == CapturePurpose::RecordPick { 410.0 } else { 490.0 };
         let hint_hx = ((w_dip - hint_hw) * 0.5).max(12.0);
-        let hint_rect = rect(hint_hx - 2.0, 12.0, hint_hx + hint_hw + 2.0, 44.0);
-
-        let sel_same = sel.left == self.painted_sel.left
-            && sel.top == self.painted_sel.top
-            && sel.right == self.painted_sel.right
-            && sel.bottom == self.painted_sel.bottom;
-
-        // 局部重绘裁剪区（DIP, 是否需要绘制放大镜）；None 表示整屏
-        let use_partial = self.partial && !self.force_full && self.have_frame;
-        let clips: Vec<(Option<D2D_RECT_F>, bool)> = if use_partial && !self.has_sel && !self.painted_has_sel && sel_same {
-            // 阶段 A：未选区仅移动十字准星与放大镜
-            let mut list: Vec<(Option<D2D_RECT_F>, bool)> = Vec::with_capacity(6);
-            let old_cx = self.painted_cur.0 as f32 / scale;
-            let old_cy = self.painted_cur.1 as f32 / scale;
-            let new_cx = self.cursor_px.0 as f32 / scale;
-            let new_cy = self.cursor_px.1 as f32 / scale;
-            for (cx, cy) in [(old_cx, old_cy), (new_cx, new_cy)] {
-                list.push((Some(clamp_rect(rect(0.0, cy - 3.0, w_dip, cy + 3.0), w_dip, h_dip)), false));
-                list.push((Some(clamp_rect(rect(cx - 3.0, 0.0, cx + 3.0, h_dip), w_dip, h_dip)), false));
-            }
-            let old_mag = pad_rect(
-                magnifier_rect_dip(self.painted_cur.0, self.painted_cur.1, scale, w_dip, h_dip),
-                3.0,
-                w_dip,
-                h_dip,
-            );
-            let new_mag = pad_rect(
-                magnifier_rect_dip(self.cursor_px.0, self.cursor_px.1, scale, w_dip, h_dip),
-                3.0,
-                w_dip,
-                h_dip,
-            );
-            list.push((Some(old_mag), false));
-            list.push((Some(new_mag), true));
-            list
-        } else if use_partial && self.has_sel && self.painted_has_sel && is_selecting && self.painted_selecting {
-            // 阶段 B：拖拽框选只重绘「旧选区∪新选区+尺寸胶囊」以及旧/新放大镜小块
-            let old_l = self.painted_sel.left as f32 / scale;
-            let old_t = self.painted_sel.top as f32 / scale;
-            let old_r = self.painted_sel.right as f32 / scale;
-            let old_b = self.painted_sel.bottom as f32 / scale;
-            let old_pill = sel_pill_rect_dip(self.painted_sel, self.purpose, self.painted_has_sel, scale, w_dip);
-            let new_pill = sel_pill_rect_dip(sel, self.purpose, self.has_sel, scale, w_dip);
-            let sel_box = pad_rect(
-                rect(old_l.min(sel_l), old_t.min(sel_t), old_r.max(sel_r), old_b.max(sel_b)),
-                10.0,
-                w_dip,
-                h_dip,
-            );
-            let sel_dirty = clamp_rect(union_rect(sel_box, union_rect(old_pill, new_pill)), w_dip, h_dip);
-            let old_mag = pad_rect(
-                magnifier_rect_dip(self.painted_cur.0, self.painted_cur.1, scale, w_dip, h_dip),
-                3.0,
-                w_dip,
-                h_dip,
-            );
-            let new_mag = pad_rect(
-                magnifier_rect_dip(self.cursor_px.0, self.cursor_px.1, scale, w_dip, h_dip),
-                3.0,
-                w_dip,
-                h_dip,
-            );
-            vec![(Some(sel_dirty), false), (Some(old_mag), false), (Some(new_mag), true)]
-        } else {
-            self.dirty.clear();
-            vec![(None, true)]
-        };
-        self.partial = false;
-        self.force_full = false;
-        let next_painted_cur = self.cursor_px;
 
         let Some(c) = &self.canvas else { return };
 
         unsafe {
             c.rt.BeginDraw();
-            for (clip, draw_mag) in clips {
-            if let Some(cr) = clip {
-                c.rt.PushAxisAlignedClip(&cr, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
-            }
 
-            // 1. 仅采样并拷贝裁剪子矩形的原屏像素（局部重绘不再反复整屏光栅化 2K/4K 位图）
+            // 1. 整屏 1:1 最近邻覆写原屏像素（2K 实测 <1ms，彻底杜绝局部裁剪导致的十字线/边框重影）
             if let Some(scr) = &self.bmp_screen {
-                let sub = clip.unwrap_or_else(|| rect(0.0, 0.0, w_dip, h_dip));
-                c.draw_bitmap_nearest(scr, sub, sub);
+                let full = rect(0.0, 0.0, w_dip, h_dip);
+                c.draw_bitmap_nearest(scr, full, full);
             }
 
             // 2. 用 4 块像素对齐暗幕围住高亮选区（关闭逐图元 AA，软件渲染极速）
@@ -889,32 +794,30 @@ impl CaptureState {
                 c.fill_rect_aliased(rect(0.0, 0.0, w_dip, h_dip), mask_col);
             }
 
-            // 未确认选区时绘制全屏 1px 十字对齐准星 + 顶部轻量操作引导条（框选后自动消失）
+            // 未确认选区时绘制对齐物理像素中心的 1px 十字对齐准星 + 顶部轻量操作引导条（框选后自动消失）
             if !self.has_sel && !matches!(self.drag_mode, DragMode::Selecting) {
-                let gx = self.cursor_px.0 as f32 / scale;
-                let gy = self.cursor_px.1 as f32 / scale;
+                let gx = (self.cursor_px.0 as f32 + 0.5) / scale;
+                let gy = (self.cursor_px.1 as f32 + 0.5) / scale;
+                let line_w = 1.0 / scale;
                 let guide_col = if self.toolbar_cfg.style != "prism" {
-                    rgba(0x07C160, 0.55)
+                    rgba(0x07C160, 0.62)
                 } else {
                     let mut gc = pal.accent;
-                    gc.a = 0.55;
+                    gc.a = 0.62;
                     gc
                 };
-                c.draw_line(0.0, gy, w_dip, gy, 1.0, guide_col);
-                c.draw_line(gx, 0.0, gx, h_dip, 1.0, guide_col);
+                c.draw_line(0.0, gy, w_dip, gy, line_w, guide_col);
+                c.draw_line(gx, 0.0, gx, h_dip, line_w, guide_col);
 
-                // 仅当裁剪区与顶部引导条相交时才排版绘制文字，避免每帧重复 DirectWrite 排版
-                if clip.is_none_or(|cr| rects_intersect(cr, hint_rect)) {
-                    let hint_txt = if self.purpose == CapturePurpose::RecordPick {
-                        "拖动框选录屏区域 · 直接按 Enter 全屏录制 · 右键 / Esc 取消"
-                    } else {
-                        "拖动框选截图 · 单击截当前窗口 · 方向键微调 · C 取色 · 右键 / Esc 取消"
-                    };
-                    let hr = rect(hint_hx, 14.0, hint_hx + hint_hw, 42.0);
-                    c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
-                    c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
-                    c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
-                }
+                let hint_txt = if self.purpose == CapturePurpose::RecordPick {
+                    "拖动框选录屏区域 · 直接按 Enter 全屏录制 · 右键 / Esc 取消"
+                } else {
+                    "拖动框选截图 · 单击截当前窗口 · 方向键微调 · C 取色 · 右键 / Esc 取消"
+                };
+                let hr = rect(hint_hx, 14.0, hint_hx + hint_hw, 42.0);
+                c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
+                c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
+                c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
             }
 
             // 5. 选区确认后绘制纯矢量图标浮动工具栏（完全遵循外观页的显隐/尺寸/对齐配置）
@@ -941,8 +844,8 @@ impl CaptureState {
                 );
                 new_tb_box = Some(tb_r);
                 new_hits = hits;
-            } else if draw_mag {
-                // 6. 未确认选区/框选中仅在放大镜脏区绘制 1 次 11×7 像素网格放大镜 HUD
+            } else {
+                // 6. 未确认选区/框选中绘制 11×7 像素网格放大镜 HUD
                 draw_magnifier_hud(
                     c,
                     &self.screen_bgra,
@@ -959,11 +862,6 @@ impl CaptureState {
                 );
             }
 
-            if clip.is_some() {
-                c.rt.PopAxisAlignedClip();
-            }
-            }
-
             let res = c.rt.EndDraw(None, None);
             // 帧时间必须在 EndDraw 完成后记录，并记下本帧耗时以供自适应喘息节流使用
             let now = std::time::Instant::now();
@@ -973,13 +871,6 @@ impl CaptureState {
                 self.canvas = None;
                 self.bmp_screen = None;
                 self.mag_bmp = None;
-                self.have_frame = false;
-            } else {
-                self.have_frame = true;
-                self.painted_cur = next_painted_cur;
-                self.painted_sel = sel;
-                self.painted_has_sel = self.has_sel;
-                self.painted_selecting = is_selecting;
             }
         }
 
@@ -1254,14 +1145,6 @@ pub fn start_session(
             sel_start: (0, 0),
             sel_rect: init_snap.unwrap_or_default(),
             cursor_px: (init_cx, init_cy),
-            partial: false,
-            force_full: true,
-            dirty: Vec::new(),
-            have_frame: false,
-            painted_cur: (init_cx, init_cy),
-            painted_sel: init_snap.unwrap_or_default(),
-            painted_has_sel: false,
-            painted_selecting: false,
             last_paint: std::time::Instant::now(),
             last_paint_dur_ms: 0,
             timer_pending: false,
@@ -1443,7 +1326,7 @@ unsafe extern "system" fn capture_wnd_proc(
                         if !ch.is_control() {
                             if let Some(st) = state.ann.strokes.get_mut(idx) {
                                 st.text.push(ch);
-                                { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                                state.request_paint_now();
                             }
                         }
                     }
@@ -1457,12 +1340,12 @@ unsafe extern "system" fn capture_wnd_proc(
                     if vk == VK_BACK.0 {
                         if let Some(st) = state.ann.strokes.get_mut(idx) {
                             st.text.pop();
-                            { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                            state.request_paint_now();
                         }
                         return LRESULT(0);
                     } else if vk == VK_RETURN.0 || vk == VK_ESCAPE.0 {
                         state.commit_text_edit();
-                        { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                        state.request_paint_now();
                         return LRESULT(0);
                     }
                     return LRESULT(0);
@@ -1472,14 +1355,10 @@ unsafe extern "system" fn capture_wnd_proc(
                     if state.shape_menu_open || state.stroke_menu_open {
                         state.shape_menu_open = false;
                         state.stroke_menu_open = false;
-                        state.partial = false;
-                        state.dirty.clear();
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        state.request_paint_now();
                     } else if state.selected_text_idx.is_some() {
                         state.selected_text_idx = None;
-                        state.partial = false;
-                        state.dirty.clear();
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        state.request_paint_now();
                     } else {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -1487,9 +1366,7 @@ unsafe extern "system" fn capture_wnd_proc(
                     if let Some(idx) = state.selected_text_idx.take() {
                         if idx < state.ann.strokes.len() {
                             state.ann.strokes.remove(idx);
-                            state.partial = false;
-                            state.dirty.clear();
-                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            state.request_paint_now();
                         }
                     }
                 } else if vk == VK_C.0 && !state.has_sel {
@@ -1539,12 +1416,12 @@ unsafe extern "system" fn capture_wnd_proc(
                     if state.selected_text_idx.is_some_and(|i| i >= state.ann.strokes.len()) {
                         state.selected_text_idx = None;
                     }
-                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                    state.request_paint_now();
                 } else if vk == VK_Y.0
                     && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
                 {
                     state.ann.redo();
-                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                    state.request_paint_now();
                 } else if let Some((dx, dy)) = match vk {
                     x if x == VK_LEFT.0 || x == VK_A.0 => Some((-1i32, 0i32)),
                     x if x == VK_RIGHT.0 || x == VK_D.0 => Some((1, 0)),
@@ -1596,14 +1473,14 @@ unsafe extern "system" fn capture_wnd_proc(
                             }
                         };
                         }
-                        { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                        state.request_paint_now();
                     } else {
                         // 未框选（放大镜取色）阶段：1px 精准挪动十字准星与光标
                         let nx = (state.cursor_px.0 + dx).clamp(0, (state.vw - 1).max(0));
                         let ny = (state.cursor_px.1 + dy).clamp(0, (state.vh - 1).max(0));
                         state.cursor_px = (nx, ny);
                         let _ = SetCursorPos(state.vx + nx, state.vy + ny);
-                        let _ = state.request_paint(true);
+                        let _ = state.request_paint();
                     }
                 }
                 LRESULT(0)
@@ -1611,7 +1488,7 @@ unsafe extern "system" fn capture_wnd_proc(
             WM_RBUTTONUP => {
                 if state.editing_text_idx.is_some() {
                     state.commit_text_edit();
-                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                    state.request_paint_now();
                 } else if state.has_sel {
                     state.has_sel = false;
                     state.shape_menu_open = false;
@@ -1619,7 +1496,7 @@ unsafe extern "system" fn capture_wnd_proc(
                     state.ann.clear();
                     state.ann.active_tool = ToolKind::Select;
                     state.hover_btn = None;
-                    { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                    state.request_paint_now();
                 } else {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1637,9 +1514,7 @@ unsafe extern "system" fn capture_wnd_proc(
                     if state.shape_menu_open || state.stroke_menu_open {
                         state.shape_menu_open = false;
                         state.stroke_menu_open = false;
-                        state.partial = false;
-                        state.dirty.clear();
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        state.request_paint_now();
                     }
                     return LRESULT(0);
                 }
@@ -1648,9 +1523,7 @@ unsafe extern "system" fn capture_wnd_proc(
                         state.ann.active_tool = ToolKind::Text;
                         state.editing_text_idx = Some(hit_idx);
                         state.selected_text_idx = Some(hit_idx);
-                        state.partial = false;
-                        state.dirty.clear();
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        state.request_paint_now();
                         return LRESULT(0);
                     }
                 }
@@ -1685,9 +1558,7 @@ unsafe extern "system" fn capture_wnd_proc(
                     if state.shape_menu_open || state.stroke_menu_open {
                         state.shape_menu_open = false;
                         state.stroke_menu_open = false;
-                        state.partial = false;
-                        state.dirty.clear();
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        state.request_paint_now();
                     }
                     return LRESULT(0);
                 }
@@ -1696,9 +1567,7 @@ unsafe extern "system" fn capture_wnd_proc(
                 if state.shape_menu_open || state.stroke_menu_open {
                     state.shape_menu_open = false;
                     state.stroke_menu_open = false;
-                    state.partial = false;
-                    state.dirty.clear();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    state.request_paint_now();
                 }
 
                 // 2. 8 手柄精确拖拽缩放（任何工具下拖角点都能微调选区！）
@@ -1728,9 +1597,7 @@ unsafe extern "system" fn capture_wnd_proc(
                                     orig,
                                     moved: false,
                                 };
-                                state.partial = false;
-                                state.dirty.clear();
-                                let _ = InvalidateRect(Some(hwnd), None, false);
+                                state.request_paint_now();
                                 return LRESULT(0);
                             }
                         }
@@ -1813,19 +1680,17 @@ unsafe extern "system" fn capture_wnd_proc(
                         };
                     }
                 }
-                { state.partial = false; state.dirty.clear(); let _ = InvalidateRect(Some(hwnd), None, false); }
+                state.request_paint_now();
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let old_sel = state.sel_rect;
                 state.cursor_px = (x, y);
-                let mut erased = false;
                 if state.has_sel && state.ann.active_tool == ToolKind::Eraser && (wparam.0 & 1) != 0 {
                     let s = state.normalized_sel();
-                    if x >= s.left && x <= s.right && y >= s.top && y <= s.bottom && state.ann.erase_at(x, y) {
-                        erased = true;
+                    if x >= s.left && x <= s.right && y >= s.top && y <= s.bottom {
+                        let _ = state.ann.erase_at(x, y);
                     }
                 }
                 let x_dip = state.px_to_dip(x);
@@ -1948,19 +1813,8 @@ unsafe extern "system" fn capture_wnd_proc(
                         }
                     }
                 }
-                let sel_same = old_sel.left == state.sel_rect.left
-                    && old_sel.top == state.sel_rect.top
-                    && old_sel.right == state.sel_rect.right
-                    && old_sel.bottom == state.sel_rect.bottom;
-                // 全部鼠标移动场景统一走自适应喘息节流，物理杜绝高回报率鼠标引发假死
-                let can_partial = !erased
-                    && state.have_frame
-                    && ((matches!(state.drag_mode, DragMode::None) && !state.has_sel && sel_same)
-                        || (matches!(state.drag_mode, DragMode::Selecting)
-                            && state.has_sel
-                            && state.painted_has_sel
-                            && state.painted_selecting));
-                let need_sync = state.request_paint(can_partial);
+                // 全部鼠标移动场景统一走自适应喘息节流 + 完整全帧重绘（既杜绝高回报率鼠标假死，又杜绝局部残影）
+                let need_sync = state.request_paint();
                 // 释放 &mut CaptureState 借用后再同步 UpdateWindow，避免重入 WM_PAINT 造成别名借用
                 let _ = state;
                 if need_sync {
@@ -3152,7 +3006,7 @@ fn draw_stroke_d2d(
     }
 }
 
-/// 计算放大镜 HUD 精确包围盒（DIP），绘制与局部脏区裁剪共用同一来源以防残影
+/// 计算放大镜 HUD 精确包围盒（DIP）
 #[inline]
 fn magnifier_rect_dip(cx_px: i32, cy_px: i32, scale: f32, w_dip: f32, h_dip: f32) -> D2D_RECT_F {
     let hud_w = 11.0 * 14.0;
@@ -3170,20 +3024,6 @@ fn magnifier_rect_dip(cx_px: i32, cy_px: i32, scale: f32, w_dip: f32, h_dip: f32
         (cur_y - hud_h - 20.0).max(8.0)
     };
     rect(x0, y0, x0 + hud_w, y0 + hud_h)
-}
-
-/// 计算选区左上角尺寸胶囊矩形（DIP）
-fn sel_pill_rect_dip(sel: RECT, purpose: CapturePurpose, has_sel: bool, scale: f32, w_dip: f32) -> D2D_RECT_F {
-    let sel_l = sel.left as f32 / scale;
-    let sel_t = sel.top as f32 / scale;
-    let pill_y = if sel_t >= 28.0 { sel_t - 24.0 } else { sel_t + 6.0 };
-    let pill_w = if purpose == CapturePurpose::RecordPick && !has_sel {
-        268.0
-    } else {
-        200.0
-    };
-    let px = sel_l.clamp(6.0, (w_dip - pill_w - 6.0).max(6.0));
-    rect(px - 2.0, pill_y - 2.0, px + pill_w + 2.0, pill_y + 22.0)
 }
 
 /// 专业 11×7 像素网格放大镜 + 实时 HEX/RGB 取色卡片
@@ -3335,33 +3175,4 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
 #[inline]
 fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-}
-
-#[inline]
-fn clamp_rect(r: D2D_RECT_F, w_dip: f32, h_dip: f32) -> D2D_RECT_F {
-    let left = r.left.clamp(0.0, w_dip);
-    let top = r.top.clamp(0.0, h_dip);
-    let right = r.right.clamp(left, w_dip);
-    let bottom = r.bottom.clamp(top, h_dip);
-    D2D_RECT_F { left, top, right, bottom }
-}
-
-#[inline]
-fn pad_rect(r: D2D_RECT_F, pad: f32, w_dip: f32, h_dip: f32) -> D2D_RECT_F {
-    clamp_rect(rect(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad), w_dip, h_dip)
-}
-
-#[inline]
-fn union_rect(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
-    rect(
-        a.left.min(b.left),
-        a.top.min(b.top),
-        a.right.max(b.right),
-        a.bottom.max(b.bottom),
-    )
-}
-
-#[inline]
-fn rects_intersect(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
-    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
