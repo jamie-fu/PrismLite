@@ -6,27 +6,30 @@ use crate::core::theme::{resolve_palette, rgba};
 use crate::gfx::d2d::{ALIGN_CENTER, D2dCanvas, VALIGN_CENTER};
 use crate::modules::eyecare::preview_card::EYE_ACT_REST_DONE;
 use std::f32::consts::PI;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
+    MONITORINFO, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA,
-    LoadCursorW, PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetForegroundWindow,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer,
+    LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 const MASK_CLASS: PCWSTR = w!("SnowAirLite_EyeRestMask_v1");
 const TIMER_ID: usize = 2;
@@ -40,8 +43,8 @@ struct RestMaskState {
     theme_mode: String,
     total_ms: u32,
     remaining_ms: u32,
-    w_dip: f32,
-    h_dip: f32,
+    /// 各块显示器相对于虚拟桌面左上角的物理像素矩形（每块屏独立居中显示完整倒计时，杜绝双屏接缝劈半）
+    monitors_px: Vec<RECT>,
 }
 
 impl RestMaskState {
@@ -65,91 +68,171 @@ impl RestMaskState {
             c.rt.Clear(Some(&bg));
         }
 
-        let cx = self.w_dip * 0.5;
-        let cy = self.h_dip * 0.44;
-        let radius = 78.0f32;
-
-        // 环形底轨
-        unsafe {
-            c.brush.SetColor(&pal.divider);
-            c.rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx, y: cy },
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &c.brush,
-                5.0,
-                None,
-            );
-        }
-
-        // 护眼绿进度圆弧（逐段高精度多线段，零额外 Geometry 开销）
+        let inv_scale = 96.0 / self.dpi.max(96.0);
         let progress = (self.remaining_ms as f32 / self.total_ms.max(1) as f32).clamp(0.0, 1.0);
         let segs = ((progress * 96.0).ceil() as usize).max(1);
         let start_angle = -PI * 0.5;
         let sweep = progress * 2.0 * PI;
-        let mut prev = D2D_POINT_2F {
-            x: cx + radius * start_angle.cos(),
-            y: cy + radius * start_angle.sin(),
-        };
-        for i in 1..=segs {
-            let a = start_angle + sweep * (i as f32 / segs as f32);
-            let cur = D2D_POINT_2F {
-                x: cx + radius * a.cos(),
-                y: cy + radius * a.sin(),
-            };
-            c.draw_line(prev.x, prev.y, cur.x, cur.y, 5.5, pal.accent);
-            prev = cur;
-        }
-
         let secs = (self.remaining_ms + 999) / 1000;
-        c.draw_text(
-            &format!("{secs}s"),
-            &c.font_title,
-            rect(cx - 70.0, cy - 28.0, cx + 70.0, cy + 8.0),
-            pal.text_primary,
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
-        c.draw_text(
-            "远眺放松中",
-            &c.font_small,
-            rect(cx - 70.0, cy + 10.0, cx + 70.0, cy + 32.0),
-            pal.accent,
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
+        let secs_text = format!("{secs}s");
+        let mut arc_pts = Vec::with_capacity(segs + 1);
 
-        c.draw_text(
-            "向 6 米外远眺，放松双眼",
-            &c.font_title,
-            rect(cx - 240.0, cy + radius + 28.0, cx + 240.0, cy + radius + 58.0),
-            pal.text_primary,
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
-        c.draw_text(
-            "原生 DWM 毛玻璃柔和遮罩 · 倒计时结束自动销毁释放内存",
-            &c.font_small,
-            rect(cx - 280.0, cy + radius + 62.0, cx + 280.0, cy + radius + 86.0),
-            pal.text_muted,
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
+        // 在每块显示器各自的正中央分别绘制完整倒计时，彻底解决双屏/多屏在接缝处显示不全
+        for mon in &self.monitors_px {
+            let ml = mon.left as f32 * inv_scale;
+            let mt = mon.top as f32 * inv_scale;
+            let mr = mon.right as f32 * inv_scale;
+            let mb = mon.bottom as f32 * inv_scale;
+            let mw = (mr - ml).max(1.0);
+            let mh = (mb - mt).max(1.0);
 
-        c.draw_text(
-            "按 Esc 或双击屏幕提前结束",
-            &c.font_small,
-            rect(cx - 180.0, self.h_dip - 64.0, cx + 180.0, self.h_dip - 36.0),
-            pal.text_secondary,
-            ALIGN_CENTER,
-            VALIGN_CENTER,
-        );
+            let cx = ml + mw * 0.5;
+            let cy = mt + mh * 0.44;
+            let radius = 78.0f32.min(mw * 0.18).min(mh * 0.22).max(48.0);
+
+            // 环形底轨
+            unsafe {
+                c.brush.SetColor(&pal.divider);
+                c.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &c.brush,
+                    5.0,
+                    None,
+                );
+            }
+
+            // 主题色圆滑进度圆弧
+            arc_pts.clear();
+            for i in 0..=segs {
+                let a = start_angle + sweep * (i as f32 / segs as f32);
+                arc_pts.push(D2D_POINT_2F {
+                    x: cx + radius * a.cos(),
+                    y: cy + radius * a.sin(),
+                });
+            }
+            c.draw_polyline(&arc_pts, 5.5, pal.accent);
+
+            let text_half_w = (mw * 0.44).min(280.0);
+            c.draw_text(
+                &secs_text,
+                &c.font_title,
+                rect(cx - 70.0, cy - 28.0, cx + 70.0, cy + 8.0),
+                pal.text_primary,
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+            c.draw_text(
+                "远眺放松中",
+                &c.font_small,
+                rect(cx - 70.0, cy + 10.0, cx + 70.0, cy + 32.0),
+                pal.accent,
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+
+            c.draw_text(
+                "向 6 米外远眺，放松双眼",
+                &c.font_title,
+                rect(cx - text_half_w, cy + radius + 28.0, cx + text_half_w, cy + radius + 58.0),
+                pal.text_primary,
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+            c.draw_text(
+                "原生 DWM 毛玻璃柔和遮罩 · 倒计时结束自动销毁释放内存",
+                &c.font_small,
+                rect(cx - text_half_w, cy + radius + 62.0, cx + text_half_w, cy + radius + 86.0),
+                pal.text_muted,
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+
+            c.draw_text(
+                "按 Esc 或双击屏幕提前结束",
+                &c.font_small,
+                rect(cx - 180.0, mb - 64.0, cx + 180.0, mb - 36.0),
+                pal.text_secondary,
+                ALIGN_CENTER,
+                VALIGN_CENTER,
+            );
+        }
 
         if unsafe { c.rt.EndDraw(None, None) }.is_err() {
             self.canvas = None;
         }
+    }
+}
+
+fn collect_monitor_rects_rel(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<RECT> {
+    struct MonCtx {
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+        out: Vec<RECT>,
+    }
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut MonCtx);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                if let Some(rel) = normalize_monitor_rect(mi.rcMonitor, ctx.vx, ctx.vy, ctx.vw, ctx.vh) {
+                    ctx.out.push(rel);
+                }
+            }
+            BOOL(1)
+        }
+    }
+    let mut ctx = MonCtx {
+        vx,
+        vy,
+        vw,
+        vh,
+        out: Vec::with_capacity(4),
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM(&mut ctx as *mut MonCtx as isize),
+        );
+    }
+    if ctx.out.is_empty() {
+        ctx.out.push(RECT {
+            left: 0,
+            top: 0,
+            right: vw,
+            bottom: vh,
+        });
+    }
+    ctx.out
+}
+
+#[inline]
+fn normalize_monitor_rect(rc: RECT, vx: i32, vy: i32, vw: i32, vh: i32) -> Option<RECT> {
+    let rel = RECT {
+        left: (rc.left - vx).clamp(0, vw),
+        top: (rc.top - vy).clamp(0, vh),
+        right: (rc.right - vx).clamp(0, vw),
+        bottom: (rc.bottom - vy).clamp(0, vh),
+    };
+    if rel.right - rel.left >= 200 && rel.bottom - rel.top >= 200 {
+        Some(rel)
+    } else {
+        None
     }
 }
 
@@ -166,7 +249,7 @@ pub fn show(
         };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(mask_wnd_proc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -179,6 +262,7 @@ pub fn show(
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+        let monitors_px = collect_monitor_rects_rel(vx, vy, vw, vh);
 
         let total_ms = rest_duration_sec.max(3) * 1000;
         let state = Box::new(RestMaskState {
@@ -189,8 +273,7 @@ pub fn show(
             theme_mode: theme_mode.to_string(),
             total_ms,
             remaining_ms: total_ms,
-            w_dip: vw as f32,
-            h_dip: vh as f32,
+            monitors_px,
         });
         let ptr = Box::into_raw(state);
 
@@ -215,8 +298,6 @@ pub fn show(
         (*ptr).hwnd = hwnd;
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         (*ptr).dpi = dpi;
-        (*ptr).w_dip = vw as f32 * 96.0 / dpi;
-        (*ptr).h_dip = vh as f32 * 96.0 / dpi;
 
         // 柔和半透明 + Win11 DWM Acrylic 尝试
         let _ = SetLayeredWindowAttributes(hwnd, Default::default(), 228, LWA_ALPHA);
@@ -337,5 +418,33 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         top,
         right,
         bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_monitor_centers_stay_inside_each_screen_with_negative_origin() {
+        // 副屏在主屏左侧（vx = -2560, vw = 5120）
+        let left_mon = normalize_monitor_rect(
+            RECT { left: -2560, top: 0, right: 0, bottom: 1440 },
+            -2560,
+            0,
+            5120,
+            1440,
+        )
+        .unwrap();
+        let right_mon = normalize_monitor_rect(
+            RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+            -2560,
+            0,
+            5120,
+            1440,
+        )
+        .unwrap();
+        assert_eq!((left_mon.left + left_mon.right) / 2, 1280);
+        assert_eq!((right_mon.left + right_mon.right) / 2, 3840);
     }
 }

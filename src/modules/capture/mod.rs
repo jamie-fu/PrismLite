@@ -681,8 +681,31 @@ impl CaptureState {
         let mut new_hits = Vec::with_capacity(20);
         let mut new_tb_box: Option<D2D_RECT_F> = None;
 
-        let hint_hw = if self.purpose == CapturePurpose::RecordPick { 440.0 } else { 540.0 };
-        let hint_hx = ((w_dip - hint_hw) * 0.5).max(12.0);
+        // 顶部引导条居中放在当前鼠标所在显示器顶部，避免双屏时横跨接缝被劈半
+        let cur_mon = self
+            .snap_index
+            .monitors
+            .iter()
+            .find(|m| {
+                self.cursor_px.0 >= m.left
+                    && self.cursor_px.0 < m.right
+                    && self.cursor_px.1 >= m.top
+                    && self.cursor_px.1 < m.bottom
+            })
+            .copied()
+            .unwrap_or(RECT {
+                left: 0,
+                top: 0,
+                right: self.vw,
+                bottom: self.vh,
+            });
+        let mon_l = cur_mon.left as f32 / scale;
+        let mon_t = cur_mon.top as f32 / scale;
+        let mon_r = cur_mon.right as f32 / scale;
+        let hint_hw = (if self.purpose == CapturePurpose::RecordPick { 440.0f32 } else { 540.0f32 })
+            .min((mon_r - mon_l - 24.0).max(200.0));
+        let hint_hx = mon_l + ((mon_r - mon_l - hint_hw) * 0.5).max(12.0);
+        let hint_hy = mon_t + 14.0;
 
         let Some(c) = &self.canvas else { return };
 
@@ -824,7 +847,7 @@ impl CaptureState {
                 } else {
                     "移动自动吸附区域 · 单击选中 / 拖动框选 · 滚轮切层级 · C 取色 · 右键/Esc 取消"
                 };
-                let hr = rect(hint_hx, 14.0, hint_hx + hint_hw, 42.0);
+                let hr = rect(hint_hx, hint_hy, hint_hx + hint_hw, hint_hy + 28.0);
                 c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
                 c.stroke_rounded_rect(hr, 14.0, 1.0, rgba(0xFFFFFF, 0.16));
                 c.draw_text(hint_txt, &c.font_small, hr, rgb(0xF8FAFC), ALIGN_CENTER, VALIGN_CENTER);
