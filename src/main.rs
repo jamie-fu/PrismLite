@@ -499,6 +499,7 @@ impl HostState {
                 if let Some(w) = self.ocr_popup_hwnd.take() {
                     let _ = DestroyWindow(w);
                 }
+                capture::pin::close_all_pins();
                 self.gamma.restore();
                 let _ = DestroyWindow(self.hwnd);
             },

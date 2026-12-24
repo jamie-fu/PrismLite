@@ -40,8 +40,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HFONT,
-    InvalidateRect, PAINTSTRUCT, SetBkColor, SetTextColor,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH,
+    HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -53,7 +54,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW,
     DestroyIcon, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HCURSOR, HICON, IDC_ARROW, IDC_HAND, LoadCursorW,
+    GetWindowTextLengthW, GetWindowTextW, HCURSOR, HICON, IDC_ARROW, IDC_HAND, IsWindow,
+    LoadCursorW,
     MoveWindow, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -263,6 +265,7 @@ struct SettingsState {
     // 历史记录页状态
     history_filter: HistoryFilter,
     thumb_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    preview_pin: Option<(usize, HWND)>,
     // 快捷键实时录制状态
     recording_hotkey: Option<HotkeySlot>,
     // 版本更新检查状态
@@ -790,33 +793,69 @@ impl SettingsState {
                 self.save_and_notify(format!("剪切板最多保留最近 {cap} 条"));
             }
             HitAction::PreviewHistoryClip(idx) => {
+                // 若此前通过历史记录点开的预览贴图仍存在，先关闭它；重复点同一条即 Toggle 关闭，防止反复堆叠
+                let mut closed_same = false;
+                if let Some((prev_idx, prev_hwnd)) = self.preview_pin.take() {
+                    let was_alive =
+                        unsafe { !prev_hwnd.is_invalid() && IsWindow(Some(prev_hwnd)).as_bool() };
+                    pin::close_pin_window(prev_hwnd);
+                    if was_alive && prev_idx == idx {
+                        closed_same = true;
+                    }
+                }
+                if closed_same {
+                    self.status_hint = Some("已关闭该条历史预览贴图".to_string());
+                    self.invalidate();
+                    return;
+                }
+
                 let entry_opt = self.shared.clip_ring.borrow().entries().get(idx).cloned();
                 if let Some(entry) = entry_opt {
                     let ring = self.shared.clip_ring.borrow();
-                    let (sw, sh) = unsafe {
-                        (
-                            GetSystemMetrics(SM_CXSCREEN).max(800),
-                            GetSystemMetrics(SM_CYSCREEN).max(600),
-                        )
+                    // 优先在控制面板当前所在的显示器工作区居中弹出，双屏不跑偏
+                    let work_rc = unsafe {
+                        let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            mi.rcWork
+                        } else {
+                            RECT {
+                                left: 0,
+                                top: 0,
+                                right: GetSystemMetrics(SM_CXSCREEN).max(800),
+                                bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+                            }
+                        }
                     };
-                    match &entry.payload {
+                    let mon_w = (work_rc.right - work_rc.left).max(400);
+                    let mon_h = (work_rc.bottom - work_rc.top).max(300);
+
+                    let created = match &entry.payload {
                         ClipPayload::Image { cache_file, .. } => {
                             let path = ring.cache_dir().join(cache_file);
-                            if let Ok((w, h, bgra)) = wic::load_png_to_bgra(&path) {
-                                let px = ((sw - w as i32) / 2).max(20);
-                                let py = ((sh - h as i32) / 2).max(20);
-                                pin::create_pin_window(px, py, w as i32, h as i32, bgra);
-                            }
+                            wic::load_png_to_bgra(&path).ok().and_then(|(w, h, bgra)| {
+                                let px = work_rc.left + ((mon_w - w as i32) / 2).max(20);
+                                let py = work_rc.top + ((mon_h - h as i32) / 2).max(20);
+                                pin::create_pin_window(px, py, w as i32, h as i32, bgra)
+                            })
                         }
-                        _ => {
-                            if let Some(txt) = ring.resolve_full_text(&entry) {
-                                if let Some((w, h, bgra)) = overlay::render_text_card(&txt) {
-                                    let px = ((sw - w as i32) / 2).max(20);
-                                    let py = ((sh - h as i32) / 2).max(20);
-                                    pin::create_pin_window(px, py, w as i32, h as i32, bgra);
-                                }
-                            }
-                        }
+                        _ => ring
+                            .resolve_full_text(&entry)
+                            .and_then(|txt| overlay::render_text_card(&txt))
+                            .and_then(|(w, h, bgra)| {
+                                let px = work_rc.left + ((mon_w - w as i32) / 2).max(20);
+                                let py = work_rc.top + ((mon_h - h as i32) / 2).max(20);
+                                pin::create_pin_window(px, py, w as i32, h as i32, bgra)
+                            }),
+                    };
+                    if let Some(pin_hwnd) = created {
+                        self.preview_pin = Some((idx, pin_hwnd));
+                        self.status_hint =
+                            Some("已贴屏预览（点右上角 × / 双击 / 按 Esc 可关闭）".to_string());
+                        self.invalidate();
                     }
                 }
             }
@@ -846,6 +885,12 @@ impl SettingsState {
                 self.invalidate();
             }
             HitAction::DeleteHistoryClip(idx) => {
+                if let Some((prev_idx, prev_hwnd)) = self.preview_pin {
+                    if prev_idx == idx {
+                        pin::close_pin_window(prev_hwnd);
+                        self.preview_pin = None;
+                    }
+                }
                 self.shared.clip_ring.borrow_mut().remove_at(idx);
                 self.status_hint = Some("已删除该条剪切板记录".to_string());
                 unsafe {
@@ -880,6 +925,9 @@ impl SettingsState {
                 self.invalidate();
             }
             HitAction::ClearAllHistory => {
+                if let Some((_, prev_hwnd)) = self.preview_pin.take() {
+                    pin::close_pin_window(prev_hwnd);
+                }
                 self.shared.clip_ring.borrow_mut().clear_unpinned();
                 self.shared.recent_recordings.borrow_mut().clear();
                 self.status_hint = Some("已清空所有非置顶历史记录".to_string());
@@ -1842,6 +1890,7 @@ pub fn open_or_focus(
             translate_draft_len: 0,
             history_filter: HistoryFilter::All,
             thumb_cache: HashMap::new(),
+            preview_pin: None,
             recording_hotkey: None,
             update_checking: false,
             update_result: None,

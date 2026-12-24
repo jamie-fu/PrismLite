@@ -231,12 +231,16 @@ pub fn compose_translation(
 
 /// 把一段文本渲染成白底卡片（用于「文本贴图」），返回 (w, h, bgra)
 pub fn render_text_card(text: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let mut s: String = text.chars().take(1500).collect();
-    if text.chars().count() > 1500 {
-        s.push('…');
-    }
-    if s.trim().is_empty() {
+    let cleaned: String = text
+        .chars()
+        .filter(|&ch| !matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .collect();
+    if cleaned.trim().is_empty() {
         return None;
+    }
+    let mut s: String = cleaned.chars().take(1500).collect();
+    if cleaned.chars().count() > 1500 {
+        s.push('…');
     }
     unsafe {
         let measure = CreateCompatibleDC(None);
@@ -271,9 +275,11 @@ pub fn render_text_card(text: &str) -> Option<(u32, u32, Vec<u8>)> {
         let _ = SelectObject(measure, old);
         let _ = DeleteDC(measure);
 
-        let pad = 16;
-        let cw = (rc.right - rc.left).clamp(120, 460) + pad * 2;
-        let ch = (rc.bottom - rc.top).clamp(24, 900) + pad * 2;
+        let pad_l = 16;
+        let pad_r = 36; // 右侧留出悬停 × 关闭按钮空间，避免遮挡文字
+        let pad_v = 14;
+        let cw = (rc.right - rc.left).clamp(140, 460) + pad_l + pad_r;
+        let ch = (rc.bottom - rc.top).clamp(24, 900) + pad_v * 2;
 
         let Some(mut dib) = Dib::new(cw, ch) else {
             let _ = DeleteObject(font.into());
@@ -292,10 +298,10 @@ pub fn render_text_card(text: &str) -> Option<(u32, u32, Vec<u8>)> {
         SetTextColor(dib.dc, colorref(31, 41, 55));
         let old = SelectObject(dib.dc, font.into());
         let mut trc = RECT {
-            left: pad,
-            top: pad,
-            right: cw - pad,
-            bottom: ch - pad,
+            left: pad_l,
+            top: pad_v,
+            right: cw - pad_r,
+            bottom: ch - pad_v,
         };
         let mut buf = wide(&s);
         DrawTextW(dib.dc, &mut buf, &mut trc, DT_WORDBREAK | DT_NOPREFIX);
@@ -304,5 +310,17 @@ pub fn render_text_card(text: &str) -> Option<(u32, u32, Vec<u8>)> {
         let _ = GdiFlush();
         let out = dib.bytes().to_vec();
         Some((cw as u32, ch as u32, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_text_card_skips_zero_width_blank() {
+        assert!(render_text_card("   \u{200B}\u{FEFF}\r\n  ").is_none());
+        let card = render_text_card("Wechat-PM(WECPM)");
+        assert!(card.is_some());
     }
 }
