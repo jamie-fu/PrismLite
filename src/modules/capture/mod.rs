@@ -9,6 +9,7 @@ pub mod annotate;
 pub mod magnifier;
 pub mod pin;
 pub mod scroll;
+pub mod snap;
 
 use crate::config::ToolbarConfig;
 use crate::core::lifecycle::{WM_APP_CAPTURE_CLOSED, WM_APP_CAPTURE_RESULT};
@@ -16,11 +17,11 @@ use crate::core::theme::{Palette, resolve_palette, rgb, rgba};
 use crate::gfx::d2d::{ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, D2dCanvas, VALIGN_CENTER};
 use crate::gfx::wic;
 use crate::modules::capture::annotate::{AnnotationStack, Stroke, ToolKind};
+use crate::modules::capture::snap::{SnapIndex, SnapUiaBatch};
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -44,20 +45,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EnumWindows, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HCURSOR,
+    GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HCURSOR,
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic,
-    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    LoadCursorW, PostMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetCursor, SetCursorPos,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CHAR,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 const CAPTURE_CLASS: PCWSTR = w!("SnowAirLite_CaptureOverlay_v1");
+/// 截图窗口内部消息：后台 UI Automation 区域采集增量到达
+const WM_APP_SNAP_UPDATE: u32 = WM_APP + 45;
 const COLOR_SWATCHES: [u32; 6] = [0xEF4444, 0xF59E0B, 0x2563EB, 0x07C160, 0x111827, 0xFFFFFF];
 const THICKNESS_LEVELS: [i32; 3] = [2, 3, 6];
 
@@ -202,7 +204,9 @@ struct CaptureState {
     vw: i32,
     vh: i32,
     screen_bgra: Vec<u8>,
-    snap_rects: Vec<RECT>,
+    snap_index: SnapIndex,
+    snap_depth: usize,
+    snap_wheel_anchor: (i32, i32),
     canvas: Option<D2dCanvas>,
     bmp_screen: Option<ID2D1Bitmap>,
     mag_bmp: Option<ID2D1Bitmap>,
@@ -677,7 +681,7 @@ impl CaptureState {
         let mut new_hits = Vec::with_capacity(20);
         let mut new_tb_box: Option<D2D_RECT_F> = None;
 
-        let hint_hw = if self.purpose == CapturePurpose::RecordPick { 410.0 } else { 490.0 };
+        let hint_hw = if self.purpose == CapturePurpose::RecordPick { 440.0 } else { 540.0 };
         let hint_hx = ((w_dip - hint_hw) * 0.5).max(12.0);
 
         let Some(c) = &self.canvas else { return };
@@ -736,21 +740,27 @@ impl CaptureState {
                     );
                 }
 
-                // 选区外框（微信翠绿 #07C160 或跟随全局主题色，外白内主题色双线防深色背景隐形）
+                // 选区外框（微信翠绿 #07C160 或跟随全局主题色；自动吸附预览态略加粗并微内收，最大化窗口也能一眼看清）
                 let is_wechat = self.toolbar_cfg.style != "prism";
-                // 选框与文字提示也保持清晰可读
-    let frame_col = if is_wechat { rgb(0x07C160) } else { pal.accent };
-                let bl = sel_l.max(1.2);
-                let bt = sel_t.max(1.2);
-                let br = sel_r.min((w_dip - 1.2).max(bl + 1.0));
-                let bb = sel_b.min((h_dip - 1.2).max(bt + 1.0));
+                let frame_col = if is_wechat { rgb(0x07C160) } else { pal.accent };
+                let is_hover_snap = !self.has_sel && !matches!(self.drag_mode, DragMode::Selecting);
+                let inset = if is_hover_snap { 1.8 } else { 1.2 };
+                let bl = sel_l.max(inset);
+                let bt = sel_t.max(inset);
+                let br = sel_r.min((w_dip - inset).max(bl + 1.0));
+                let bb = sel_b.min((h_dip - inset).max(bt + 1.0));
                 c.stroke_rounded_rect(
                     rect(bl - 1.0, bt - 1.0, br + 1.0, bb + 1.0),
                     0.0,
                     1.0,
-                    rgba(0xFFFFFF, 0.55),
+                    rgba(0xFFFFFF, if is_hover_snap { 0.72 } else { 0.55 }),
                 );
-                c.stroke_rounded_rect(rect(bl, bt, br, bb), 0.0, 1.8, frame_col);
+                c.stroke_rounded_rect(
+                    rect(bl, bt, br, bb),
+                    0.0,
+                    if is_hover_snap { 2.4 } else { 1.8 },
+                    frame_col,
+                );
 
                 // 8 个微信风格实心小方点缩放手柄
                 if self.has_sel {
@@ -810,9 +820,9 @@ impl CaptureState {
                 c.draw_line(gx, 0.0, gx, h_dip, line_w, guide_col);
 
                 let hint_txt = if self.purpose == CapturePurpose::RecordPick {
-                    "拖动框选录屏区域 · 直接按 Enter 全屏录制 · 右键 / Esc 取消"
+                    "移动自动吸附区域 · 单击选中 / 拖动框选 · 滚轮切层级 · Enter 全屏 · Esc 取消"
                 } else {
-                    "拖动框选截图 · 单击截当前窗口 · 方向键微调 · C 取色 · 右键 / Esc 取消"
+                    "移动自动吸附区域 · 单击选中 / 拖动框选 · 滚轮切层级 · C 取色 · 右键/Esc 取消"
                 };
                 let hr = rect(hint_hx, 14.0, hint_hx + hint_hw, 42.0);
                 c.fill_rounded_rect(hr, 14.0, rgba(0x18181B, 0.84));
@@ -1072,17 +1082,7 @@ pub fn start_session(
             return;
         };
 
-        let mut snap_rects: Vec<RECT> = Vec::with_capacity(64);
-        let _ = EnumWindows(
-            Some(enum_win_cb),
-            LPARAM(&mut snap_rects as *mut Vec<RECT> as isize),
-        );
-        for r in &mut snap_rects {
-            r.left -= vx;
-            r.top -= vy;
-            r.right -= vx;
-            r.bottom -= vy;
-        }
+        let snap_index = SnapIndex::collect_fast(vx, vy, vw, vh);
 
         let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else {
             return;
@@ -1115,10 +1115,7 @@ pub fn start_session(
         let _ = GetCursorPos(&mut pt);
         let init_cx = (pt.x - vx).clamp(0, vw - 1);
         let init_cy = (pt.y - vy).clamp(0, vh - 1);
-        let init_snap = snap_rects
-            .iter()
-            .find(|r| init_cx >= r.left && init_cx <= r.right && init_cy >= r.top && init_cy <= r.bottom)
-            .copied();
+        let init_snap = snap_index.hit_at(init_cx, init_cy, 0);
 
         let state = Box::new(CaptureState {
             hwnd: HWND::default(),
@@ -1134,7 +1131,9 @@ pub fn start_session(
             vw,
             vh,
             screen_bgra,
-            snap_rects,
+            snap_index,
+            snap_depth: 0,
+            snap_wheel_anchor: (init_cx, init_cy),
             canvas: None,
             bmp_screen: None,
             mag_bmp: None,
@@ -1190,74 +1189,14 @@ pub fn start_session(
 
         (*ptr).hwnd = hwnd;
         (*ptr).dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        // 后台线程异步补全 UI Automation 内部子区域（绝不阻塞截图瞬时打开与光标移动）
+        (*ptr)
+            .snap_index
+            .spawn_uia_enrichment(hwnd, WM_APP_SNAP_UPDATE, vx, vy, init_cx, init_cy);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), vx, vy, vw, vh, Default::default());
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         *current = Some(hwnd);
-    }
-}
-
-unsafe extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        // 过滤悬浮工具窗口（避免吸附到隐形 ToolWindow）
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-            return BOOL(1);
-        }
-        // 过滤 Win10/11 被 DWM 隐藏的 UWP / 其他虚拟桌面 Cloaked 窗口
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
-            size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
-            return BOOL(1);
-        }
-        // 过滤自身进程窗口
-        let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id() {
-            return BOOL(1);
-        }
-
-        // 过滤桌面壁纸/图标层与任务栏壳窗口，避免整块桌面被吸附成全屏无暗幕状态
-        let mut cls_buf = [0u16; 64];
-        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
-        if cls_len > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-            if matches!(
-                cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return BOOL(1);
-            }
-        }
-
-        let mut r = RECT::default();
-        let got_rect = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut RECT as *mut std::ffi::c_void,
-            size_of::<RECT>() as u32,
-        )
-        .is_ok()
-            || GetWindowRect(hwnd, &mut r).is_ok();
-
-        if got_rect
-            && r.right - r.left > 48
-            && r.bottom - r.top > 48
-        {
-            let list = &mut *(lparam.0 as *mut Vec<RECT>);
-            list.push(r);
-        }
-        BOOL(1)
     }
 }
 
@@ -1475,12 +1414,51 @@ unsafe extern "system" fn capture_wnd_proc(
                         }
                         state.request_paint_now();
                     } else {
-                        // 未框选（放大镜取色）阶段：1px 精准挪动十字准星与光标
+                        // 未框选（自动吸附 / 放大镜取色）阶段：1px 精准挪动十字准星并实时更新吸附区
                         let nx = (state.cursor_px.0 + dx).clamp(0, (state.vw - 1).max(0));
                         let ny = (state.cursor_px.1 + dy).clamp(0, (state.vh - 1).max(0));
                         state.cursor_px = (nx, ny);
+                        state.snap_depth = 0;
+                        let found = state.snap_index.hit_at(nx, ny, 0);
+                        state.hover_snap_rect = found;
+                        state.sel_rect = found.unwrap_or_default();
                         let _ = SetCursorPos(state.vx + nx, state.vy + ny);
                         let _ = state.request_paint();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP_SNAP_UPDATE => {
+                if wparam.0 != 0 {
+                    let batch = *Box::from_raw(wparam.0 as *mut SnapUiaBatch);
+                    state.snap_index.merge_uia_batch(batch);
+                    if !state.has_sel && matches!(state.drag_mode, DragMode::None) {
+                        let (cx, cy) = state.cursor_px;
+                        let found = state.snap_index.hit_at(cx, cy, state.snap_depth);
+                        state.hover_snap_rect = found;
+                        state.sel_rect = found.unwrap_or_default();
+                        state.request_paint_now();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                // 未确认选区时滚轮上下逐级切换吸附层级：小元素 ↔ 父容器 ↔ 整个窗口
+                if !state.has_sel && matches!(state.drag_mode, DragMode::None) {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    let (cx, cy) = state.cursor_px;
+                    let cands = state.snap_index.candidates_at(cx, cy);
+                    if !cands.is_empty() {
+                        if delta > 0 {
+                            state.snap_depth = (state.snap_depth + 1).min(cands.len() - 1);
+                        } else if delta < 0 {
+                            state.snap_depth = state.snap_depth.saturating_sub(1);
+                        }
+                        state.snap_wheel_anchor = (cx, cy);
+                        let found = Some(cands[state.snap_depth]);
+                        state.hover_snap_rect = found;
+                        state.sel_rect = found.unwrap_or_default();
+                        state.request_paint_now();
                     }
                 }
                 LRESULT(0)
@@ -1496,6 +1474,11 @@ unsafe extern "system" fn capture_wnd_proc(
                     state.ann.clear();
                     state.ann.active_tool = ToolKind::Select;
                     state.hover_btn = None;
+                    state.snap_depth = 0;
+                    let (cx, cy) = state.cursor_px;
+                    let found = state.snap_index.hit_at(cx, cy, 0);
+                    state.hover_snap_rect = found;
+                    state.sel_rect = found.unwrap_or_default();
                     state.request_paint_now();
                 } else {
                     let _ = DestroyWindow(hwnd);
@@ -1791,15 +1774,14 @@ unsafe extern "system" fn capture_wnd_proc(
                     }
                     DragMode::None => {
                         if !state.has_sel {
-                            if let Some(found) = state.snap_rects.iter().find(|r| {
-                                x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-                            }) {
-                                state.hover_snap_rect = Some(*found);
-                                state.sel_rect = *found;
-                            } else {
-                                state.hover_snap_rect = None;
-                                state.sel_rect = RECT::default();
+                            // 鼠标离开滚轮切换锚点超过 4px 时自动恢复默认最小区域吸附
+                            let (ax, ay) = state.snap_wheel_anchor;
+                            if (x - ax).abs() > 4 || (y - ay).abs() > 4 {
+                                state.snap_depth = 0;
                             }
+                            let found = state.snap_index.hit_at(x, y, state.snap_depth);
+                            state.hover_snap_rect = found;
+                            state.sel_rect = found.unwrap_or_default();
                         } else {
                             let next_hover = state
                                 .tb_hits
@@ -1835,13 +1817,10 @@ unsafe extern "system" fn capture_wnd_proc(
                     let dx = (x - state.sel_start.0).abs();
                     let dy = (y - state.sel_start.1).abs();
                     if dx < 4 && dy < 4 {
-                        if let Some(found) = state.hover_snap_rect.or_else(|| {
-                            state
-                                .snap_rects
-                                .iter()
-                                .find(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
-                                .copied()
-                        }) {
+                        if let Some(found) = state
+                            .hover_snap_rect
+                            .or_else(|| state.snap_index.hit_at(x, y, state.snap_depth))
+                        {
                             state.sel_rect = found;
                             state.has_sel = true;
                         }

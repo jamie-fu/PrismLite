@@ -1,6 +1,6 @@
 [package]
 name = "snowair-lite"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 description = "极低内存纯 Windows 原生 Rust 效率工具箱（截图/录屏/5条剪切板/护眼/离线OCR与译文）"
 build = "build.rs"
@@ -47,6 +47,7 @@ windows = { version = "0.60", features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
     "Win32_UI_ColorSystem",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
