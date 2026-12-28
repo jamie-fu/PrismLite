@@ -41,6 +41,7 @@ pub fn translate_free(text: &str, preferred_engine: &str) -> Result<String, Stri
 }
 
 /// 按指定源语言与目标语言翻译（target: "en" | "ja" | "ko" | "fr" | "de" | "zh-CN"）
+/// 对超过 900 字符的超长段落自动按换行/句末标点无损分块翻译并拼接，避免免 Key 节点截断
 pub fn translate_to_lang(
     text: &str,
     preferred_engine: &str,
@@ -51,7 +52,27 @@ pub fn translate_to_lang(
     if trimmed.is_empty() {
         return Ok(String::new());
     }
+    let chunks = split_long_text_chunks(trimmed, 900);
+    if chunks.len() <= 1 {
+        return translate_single_chunk(trimmed, preferred_engine, source_lang, target_lang);
+    }
+    let mut out_parts = Vec::with_capacity(chunks.len());
+    for (chunk, sep) in chunks {
+        let tr = translate_single_chunk(&chunk, preferred_engine, source_lang, target_lang)?;
+        out_parts.push(tr);
+        if !sep.is_empty() {
+            out_parts.push(sep);
+        }
+    }
+    Ok(out_parts.concat())
+}
 
+fn translate_single_chunk(
+    trimmed: &str,
+    preferred_engine: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, String> {
     // 优先保证国内免代理直连：必应中国 + 有道排在最前，不让国内用户在被墙节点上干等
     let order: [&str; 4] = match preferred_engine {
         "youdao" => ["youdao", "microsoft", "mymemory", "google"],
@@ -193,6 +214,49 @@ fn call_bing_ttranslatev3(
     Err("必应中国未返回译文".to_string())
 }
 
+/// 将超长文本按换行或中英文句末标点切分为不超过 `max_chars` 的语义块，返回 `(块文本, 衔接分隔符)`
+fn split_long_text_chunks(text: &str, max_chars: usize) -> Vec<(String, String)> {
+    if text.chars().count() <= max_chars {
+        return vec![(text.to_string(), String::new())];
+    }
+    let mut chunks: Vec<(String, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+
+    for ch in text.chars() {
+        cur.push(ch);
+        cur_len += 1;
+        let is_newline = ch == '\n';
+        let is_punct = matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '；' | ';');
+        if (is_newline && cur_len >= max_chars / 2)
+            || (is_punct && cur_len >= (max_chars * 3) / 4)
+            || cur_len >= max_chars
+        {
+            let sep = if is_newline {
+                cur.pop();
+                "\n".to_string()
+            } else if is_punct && matches!(ch, '.' | '!' | '?' | ';') {
+                " ".to_string()
+            } else {
+                String::new()
+            };
+            let trimmed = cur.trim_matches(|c: char| c == '\r');
+            if !trimmed.trim().is_empty() {
+                chunks.push((trimmed.to_string(), sep));
+            }
+            cur.clear();
+            cur_len = 0;
+        }
+    }
+    let tail = cur.trim_matches(|c: char| c == '\r');
+    if !tail.trim().is_empty() {
+        chunks.push((tail.to_string(), String::new()));
+    } else if let Some(last) = chunks.last_mut() {
+        last.1.clear();
+    }
+    chunks
+}
+
 /// 2. 有道翻译移动极速接口 (m.youdao.com/translate)，国内 ~250ms 直连免代理
 fn translate_youdao_mobile(
     text: &str,
@@ -287,7 +351,7 @@ fn translate_mymemory(
     Err("MyMemory 未返回译文".to_string())
 }
 
-/// 4. 谷歌翻译 clients5 接口（Chrome 扩展端点，比 gtx 更不易 429）
+/// 4. 谷歌翻译 clients5 接口（Chrome 扩展端点，POST 传输避免长文 URL 超限）
 fn translate_google_clients5(
     text: &str,
     source_lang: &str,
@@ -306,34 +370,38 @@ fn translate_google_clients5(
         "de" => "de",
         _ => "en",
     };
-    let path = format!(
-        "/translate_a/t?client=dict-chrome-ex&sl={sl}&tl={tl}&q={}",
-        url_encode(text)
-    );
-    let resp = winhttp_request("clients5.google.com", 443, "GET", &path, None, None)?;
+    let path = format!("/translate_a/t?client=dict-chrome-ex&sl={sl}&tl={tl}");
+    let form = format!("q={}", url_encode(text));
+    let headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+    let resp = winhttp_request(
+        "clients5.google.com",
+        443,
+        "POST",
+        &path,
+        Some(headers),
+        Some(form.as_bytes()),
+    )?;
     let resp_str = String::from_utf8(resp).map_err(|e| e.to_string())?;
     let Value::Array(root) =
         json::from_str::<Value>(&resp_str).map_err(|_| "解析谷歌翻译 JSON 失败")?
     else {
         return Err("谷歌翻译响应格式异常".to_string());
     };
-    // 兼容 [["translated", "src_lang"]] 与 ["translated"] 两种响应形态
-    if let Some(first) = root.first() {
-        match first {
+    // 兼容 [["translated", "src_lang"], ...] 与 ["translated", ...] 两种多段响应形态
+    let mut joined = String::new();
+    for item in &root {
+        match item {
             Value::Array(pair) => {
                 if let Some(Value::String(s)) = pair.first() {
-                    if !s.trim().is_empty() {
-                        return Ok(s.clone());
-                    }
+                    joined.push_str(s);
                 }
             }
-            Value::String(s) => {
-                if !s.trim().is_empty() {
-                    return Ok(s.clone());
-                }
-            }
+            Value::String(s) => joined.push_str(s),
             _ => {}
         }
+    }
+    if !joined.trim().is_empty() {
+        return Ok(joined);
     }
     Err("谷歌翻译未返回译文".to_string())
 }
@@ -489,6 +557,21 @@ fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_long_text_chunks_preserves_all_content() {
+        let short = "短句不拆分";
+        assert_eq!(split_long_text_chunks(short, 900).len(), 1);
+
+        let para = "第一段测试句子，用于验证超长文本按标点和换行安全切块。\n".repeat(45);
+        let chunks = split_long_text_chunks(&para, 300);
+        assert!(chunks.len() >= 3);
+        for (c, _) in &chunks {
+            assert!(c.chars().count() <= 300);
+        }
+        let rebuilt: String = chunks.into_iter().map(|(c, sep)| format!("{c}{sep}")).collect();
+        assert_eq!(rebuilt.trim(), para.trim());
+    }
 
     #[test]
     #[ignore] // 需联网运行：cargo test live_china_translators_work -- --ignored --nocapture

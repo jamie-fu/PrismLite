@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::thread;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -54,15 +54,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW,
     DestroyIcon, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HCURSOR, HICON, IDC_ARROW, IDC_HAND, IsWindow,
-    LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HCURSOR, HICON, IDC_ARROW, IDC_HAND,
+    IsWindow, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WNDPROC,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -262,6 +262,9 @@ struct SettingsState {
     translate_edit: HWND,
     translate_orig_proc: WNDPROC,
     translate_draft_len: usize,
+    translate_scroll_y: f32,
+    translate_max_scroll: f32,
+    translate_stick_bottom: bool,
     // 历史记录页状态
     history_filter: HistoryFilter,
     thumb_cache: HashMap<String, Option<ID2D1Bitmap>>,
@@ -523,6 +526,7 @@ impl SettingsState {
         set_edit_text(self.translate_edit, "");
         self.translate_draft_len = 0;
         self.translating = true;
+        self.translate_stick_bottom = true;
         self.status_hint = Some("正在调用免 Key 翻译接口...".to_string());
         self.invalidate();
 
@@ -1335,6 +1339,9 @@ impl SettingsState {
         let source_lang = self.source_lang.clone();
         let translating = self.translating;
         let draft_len = self.translate_draft_len;
+        let tr_scroll_in = self.translate_scroll_y;
+        let tr_stick_bottom = self.translate_stick_bottom;
+        let mut next_tr_scroll: Option<(f32, f32)> = None;
         let turns_snap: Vec<(String, String)> = self
             .turns
             .iter()
@@ -1653,7 +1660,7 @@ impl SettingsState {
 
         match active_tab {
             NavTab::Translate => {
-                draw_tab_translate(
+                next_tr_scroll = Some(draw_tab_translate(
                     c,
                     &pal,
                     &cfg,
@@ -1665,9 +1672,11 @@ impl SettingsState {
                     &turns_snap,
                     translating,
                     draft_len,
+                    tr_scroll_in,
+                    tr_stick_bottom,
                     hover,
                     &mut zones,
-                );
+                ));
             }
             NavTab::History => {
                 draw_tab_history(
@@ -1792,6 +1801,11 @@ impl SettingsState {
 
         self.hit_zones = zones;
         self.slider_rect = slider_box;
+        if let Some((sy, max_sy)) = next_tr_scroll {
+            self.translate_scroll_y = sy;
+            self.translate_max_scroll = max_sy;
+            self.translate_stick_bottom = false;
+        }
     }
 }
 
@@ -1888,6 +1902,9 @@ pub fn open_or_focus(
             translate_edit: HWND::default(),
             translate_orig_proc: None,
             translate_draft_len: 0,
+            translate_scroll_y: 0.0,
+            translate_max_scroll: 0.0,
+            translate_stick_bottom: true,
             history_filter: HistoryFilter::All,
             thumb_cache: HashMap::new(),
             preview_pin: None,
@@ -2023,7 +2040,16 @@ unsafe extern "system" fn translate_edit_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let state = &mut *ptr;
-        if msg == WM_KEYDOWN {
+        if msg == WM_MOUSEWHEEL {
+            // 若鼠标位于输入框上方（如在气泡对话区滚动查看超长译文），转发给主窗口滚动对话流
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut erc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut erc);
+            if sx < erc.left || sx > erc.right || sy < erc.top || sy > erc.bottom {
+                return SendMessageW(parent, WM_MOUSEWHEEL, Some(wparam), Some(lparam));
+            }
+        } else if msg == WM_KEYDOWN {
             let vk = wparam.0 as u16;
             if vk == VK_RETURN.0 {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
@@ -2088,10 +2114,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         source: res.source,
                         translated: res.translated,
                     });
-                    if state.turns.len() > 8 {
+                    if state.turns.len() > 12 {
                         state.turns.remove(0);
                     }
-                    state.status_hint = Some("翻译完成，点击右侧复制图标可写入剪切板".to_string());
+                    state.translate_stick_bottom = true;
+                    state.status_hint = Some("翻译完成，支持滚轮滚动查看全文，点击复制可写入剪切板".to_string());
                     state.invalidate();
                 }
                 LRESULT(0)
@@ -2174,6 +2201,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 state.paint();
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                if state.active_tab == NavTab::Translate && state.translate_max_scroll > 0.5 {
+                    let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
+                    let step = (delta / 120.0) * 52.0;
+                    let next = (state.translate_scroll_y - step)
+                        .clamp(0.0, state.translate_max_scroll);
+                    if (next - state.translate_scroll_y).abs() > 0.2 {
+                        state.translate_scroll_y = next;
+                        state.translate_stick_bottom = false;
+                        state.invalidate();
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => {
                 let x = state.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
@@ -2275,9 +2317,12 @@ fn draw_tab_translate(
     turns: &[(String, String)],
     translating: bool,
     draft_len: usize,
+    scroll_y: f32,
+    stick_bottom: bool,
     hover: Option<HitAction>,
     zones: &mut Vec<HitZone>,
-) {
+) -> (f32, f32) {
+    let _ = POINT::default();
     // 1. 顶部语言对 + 任意框打字即译开关白卡
     let top_card = rect(x, y, x + w, y + 46.0);
     draw_card(c, pal, top_card, 12.0);
@@ -2314,14 +2359,17 @@ fn draw_tab_translate(
         VALIGN_CENTER,
     );
 
-    // 2. 中部气泡对话区（最近 3 轮清晰呈现）
+    // 2. 中部可滚动多行自适应气泡对话区（DirectWrite 精确测量高度 + 裁剪视口 + 滚轮滚动）
     let composer_h = 114.0;
     let composer_top = translate_composer_top(y + h + 32.0);
-    let thread_top = y + 58.0;
-    let thread_bottom = composer_top - 12.0;
+    let thread_top = y + 56.0;
+    let thread_bottom = (composer_top - 10.0).max(thread_top + 60.0);
+    let viewport_h = (thread_bottom - thread_top).max(1.0);
 
-    let mut ty = thread_top + 4.0;
-    if turns.is_empty() {
+    let mut actual_scroll = 0.0f32;
+    let mut max_scroll = 0.0f32;
+
+    if turns.is_empty() && !translating {
         c.draw_text(
             "在下方输入文本按 Enter 翻译，或外部复制/截图后按 Alt+C 识别翻译",
             &c.font_small,
@@ -2330,65 +2378,153 @@ fn draw_tab_translate(
             ALIGN_CENTER,
             VALIGN_CENTER,
         );
-    }
-    let visible_start = turns.len().saturating_sub(3);
-    for (offset, (src, tgt)) in turns[visible_start..].iter().enumerate() {
-        let real_idx = visible_start + offset;
-        if ty + 84.0 > thread_bottom {
-            break;
+    } else {
+        let avail_w = (w - 10.0).max(200.0); // 右侧预留 10 DIP 给轻量滚动条
+        let pad_x = 14.0f32;
+        let pad_y = 9.0f32;
+        let max_src_bw = (avail_w * 0.80).max(160.0);
+        let max_tgt_bw = (avail_w - 58.0).min(avail_w * 0.86).max(150.0);
+
+        struct BubbleMeasure {
+            src_bw: f32,
+            src_bh: f32,
+            tgt_bw: f32,
+            tgt_bh: f32,
         }
-        // 右侧：深墨原文气泡
-        let src_w = (src.chars().count() as f32 * 13.5 + 32.0).clamp(80.0, w * 0.72);
-        let src_b = rect(x + w - src_w, ty, x + w, ty + 36.0);
-        c.fill_rounded_rect(src_b, 14.0, pal.source_bubble_bg);
-        c.draw_text(
-            src,
-            &c.font_body,
-            rect(src_b.left + 14.0, src_b.top, src_b.right - 14.0, src_b.bottom),
-            rgb(0xFFFFFF),
-            ALIGN_LEFT,
-            VALIGN_CENTER,
-        );
-        ty += 44.0;
 
-        // 左侧：雪白译文气泡 + 一键复制按钮
-        let tgt_w = (tgt.chars().count() as f32 * 9.5 + 36.0).clamp(110.0, w * 0.76);
-        let tgt_b = rect(x, ty, x + tgt_w, ty + 38.0);
-        draw_card(c, pal, tgt_b, 14.0);
-        c.draw_text(
-            tgt,
-            &c.font_body,
-            rect(tgt_b.left + 14.0, tgt_b.top, tgt_b.right - 14.0, tgt_b.bottom),
-            pal.text_primary,
-            ALIGN_LEFT,
-            VALIGN_CENTER,
-        );
+        let mut measured = Vec::with_capacity(turns.len());
+        let mut total_h = 4.0f32;
+        for (src, tgt) in turns.iter() {
+            let (stw, sth) =
+                c.measure_text(src, &c.font_body, (max_src_bw - pad_x * 2.0).max(60.0));
+            let src_bw = (stw + pad_x * 2.0 + 3.0).ceil().clamp(64.0, max_src_bw);
+            let src_bh = (sth + pad_y * 2.0).ceil().max(36.0);
 
-        let copy_r = rect(tgt_b.right + 8.0, ty + 5.0, tgt_b.right + 56.0, ty + 33.0);
-        draw_outline_btn(
-            c,
-            pal,
-            copy_r,
-            "复制",
-            hover == Some(HitAction::CopyTranslateTurn(real_idx)),
-            false,
-        );
-        zones.push(HitZone {
-            rect: copy_r,
-            action: HitAction::CopyTranslateTurn(real_idx),
-        });
-        ty += 48.0;
-    }
+            let (ttw, tth) =
+                c.measure_text(tgt, &c.font_body, (max_tgt_bw - pad_x * 2.0).max(60.0));
+            let tgt_bw = (ttw + pad_x * 2.0 + 3.0).ceil().clamp(88.0, max_tgt_bw);
+            let tgt_bh = (tth + pad_y * 2.0).ceil().max(38.0);
 
-    if translating {
-        c.draw_text(
-            "正在翻译中...",
-            &c.font_small,
-            rect(x + 4.0, ty, x + 160.0, ty + 20.0),
-            pal.accent,
-            ALIGN_LEFT,
-            VALIGN_CENTER,
-        );
+            total_h += src_bh + 8.0 + tgt_bh + 14.0;
+            measured.push(BubbleMeasure {
+                src_bw,
+                src_bh,
+                tgt_bw,
+                tgt_bh,
+            });
+        }
+        if translating {
+            total_h += 26.0;
+        }
+
+        max_scroll = (total_h - viewport_h).max(0.0);
+        actual_scroll = if stick_bottom {
+            max_scroll
+        } else {
+            scroll_y.clamp(0.0, max_scroll)
+        };
+
+        let clip_r = rect(x - 2.0, thread_top, x + w + 2.0, thread_bottom);
+        c.push_clip(clip_r);
+
+        let mut ty = thread_top + 2.0 - actual_scroll;
+        for (real_idx, ((src, tgt), m)) in turns.iter().zip(measured.iter()).enumerate() {
+            // 右侧：深墨原文气泡（多行自适应高度，顶部对齐完整展示）
+            let src_b = rect(x + avail_w - m.src_bw, ty, x + avail_w, ty + m.src_bh);
+            if src_b.bottom > thread_top && src_b.top < thread_bottom {
+                c.fill_rounded_rect(src_b, 14.0, pal.source_bubble_bg);
+                c.draw_text(
+                    src,
+                    &c.font_body,
+                    rect(
+                        src_b.left + pad_x,
+                        src_b.top + pad_y,
+                        src_b.right - pad_x,
+                        src_b.bottom - pad_y + 2.0,
+                    ),
+                    rgb(0xFFFFFF),
+                    ALIGN_LEFT,
+                    VALIGN_TOP,
+                );
+            }
+            ty += m.src_bh + 8.0;
+
+            // 左侧：雪白译文气泡 + 一键复制按钮
+            let tgt_b = rect(x, ty, x + m.tgt_bw, ty + m.tgt_bh);
+            if tgt_b.bottom > thread_top && tgt_b.top < thread_bottom {
+                draw_card(c, pal, tgt_b, 14.0);
+                c.draw_text(
+                    tgt,
+                    &c.font_body,
+                    rect(
+                        tgt_b.left + pad_x,
+                        tgt_b.top + pad_y,
+                        tgt_b.right - pad_x,
+                        tgt_b.bottom - pad_y + 2.0,
+                    ),
+                    pal.text_primary,
+                    ALIGN_LEFT,
+                    VALIGN_TOP,
+                );
+
+                let copy_y = if m.tgt_bh <= 44.0 {
+                    ty + (m.tgt_bh - 28.0) * 0.5
+                } else {
+                    (ty + 6.0).max(thread_top + 4.0).min(tgt_b.bottom - 32.0)
+                };
+                let copy_r = rect(tgt_b.right + 8.0, copy_y, tgt_b.right + 56.0, copy_y + 28.0);
+                if copy_r.bottom > thread_top + 2.0 && copy_r.top < thread_bottom - 2.0 {
+                    draw_outline_btn(
+                        c,
+                        pal,
+                        copy_r,
+                        "复制",
+                        hover == Some(HitAction::CopyTranslateTurn(real_idx)),
+                        false,
+                    );
+                    let hit_top = copy_r.top.max(thread_top);
+                    let hit_bot = copy_r.bottom.min(thread_bottom);
+                    if hit_bot > hit_top + 4.0 {
+                        zones.push(HitZone {
+                            rect: rect(copy_r.left, hit_top, copy_r.right, hit_bot),
+                            action: HitAction::CopyTranslateTurn(real_idx),
+                        });
+                    }
+                }
+            }
+            ty += m.tgt_bh + 14.0;
+        }
+
+        if translating && ty < thread_bottom {
+            c.draw_text(
+                "正在翻译中...",
+                &c.font_small,
+                rect(x + 4.0, ty, x + 160.0, ty + 20.0),
+                pal.accent,
+                ALIGN_LEFT,
+                VALIGN_CENTER,
+            );
+        }
+
+        // 超出视口高度时，在最右侧绘制 4px 轻量圆角滚动条滑块
+        if max_scroll > 1.0 {
+            let track_h = (viewport_h - 4.0).max(24.0);
+            let thumb_h = (track_h * (viewport_h / total_h.max(1.0))).clamp(24.0, track_h);
+            let ratio = (actual_scroll / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = thread_top + 2.0 + (track_h - thumb_h) * ratio;
+            let thumb_col = if pal.is_dark {
+                rgba(0xFFFFFF, 0.24)
+            } else {
+                rgba(0x000000, 0.18)
+            };
+            c.fill_rounded_rect(
+                rect(x + w - 4.5, thumb_y, x + w - 0.5, thumb_y + thumb_h),
+                2.0,
+                thumb_col,
+            );
+        }
+
+        c.pop_clip();
     }
 
     // 3. 底部悬浮输入卡片（内置原生多行 EDIT 控件 + 引擎切换 + 字数 + 发送圆钮）
@@ -2456,6 +2592,8 @@ fn draw_tab_translate(
         ALIGN_RIGHT,
         VALIGN_CENTER,
     );
+
+    (actual_scroll, max_scroll)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2606,7 +2744,7 @@ fn draw_tab_history(
             let title = ClipboardRing5::display_title(entry);
             c.draw_text(
                 &title,
-                &c.font_body,
+                &c.font_body_ellipsis,
                 rect(text_l, ry, x + w - 160.0, ry + row_h),
                 pal.text_primary,
                 ALIGN_LEFT,

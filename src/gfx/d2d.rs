@@ -28,8 +28,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -39,7 +39,6 @@ use windows::core::{Interface, PCWSTR, Result, w};
 /// 绑定到单个窗口生命周期的 Direct2D + DirectWrite 绘图器；窗口销毁时整块 Drop 释放全部 COM 资源
 pub struct D2dCanvas {
     pub factory: ID2D1Factory,
-    #[allow(dead_code)]
     pub dwrite: IDWriteFactory,
     pub rt: ID2D1RenderTarget,
     hwnd_rt: Option<ID2D1HwndRenderTarget>,
@@ -487,6 +486,48 @@ impl D2dCanvas {
                     .DrawGeometry(&geo, &self.brush, stroke_width, self.round_stroke.as_ref());
             }
         }
+    }
+
+    pub fn push_clip(&self, rect: D2D_RECT_F) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// 使用 DirectWrite 精确测量文本在给定最大折行宽度下的真实排版宽高 (width_dip, height_dip)
+    pub fn measure_text(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_width: f32,
+    ) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, 18.0);
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mw = max_width.max(16.0);
+        unsafe {
+            let _ = format.SetTextAlignment(ALIGN_LEFT);
+            let _ = format.SetParagraphAlignment(VALIGN_TOP);
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, mw, 100_000.0) {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut m).is_ok() {
+                    let w = m.widthIncludingTrailingWhitespace.max(m.width).min(mw);
+                    let h = m.height.max(18.0);
+                    return (w, h);
+                }
+            }
+        }
+        // 极端兜底估算
+        let approx_lines = ((text.chars().count() as f32 * 13.0) / mw).ceil().max(1.0);
+        (mw, approx_lines * 20.0)
     }
 
     pub fn draw_text(
